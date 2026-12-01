@@ -57,6 +57,14 @@ pub struct InstallRequest {
     /// kept in it once downloaded when `keep` says so.
     #[serde(default)]
     pub cache: Option<crate::cache::CacheUse>,
+    /// A download that's a Windows setup program is run while it installs (setup.rs). False (the player turned it off
+    /// in Settings), it's kept in the app's folder as any other file, and Play starts it.
+    #[serde(default = "yes")]
+    pub run_setup: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Serialize)]
@@ -77,6 +85,15 @@ pub struct Installed {
     pub restart: bool,
     /// A setup program installed it, in the app's folder or outside it.
     pub setup: bool,
+    /// Earlier releases' programs this release's took the place of (`replaced_programs`).
+    pub replaced: Option<Replaced>,
+}
+
+/// The programs an update took away, and the one in their place: names in the app's folder.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Replaced {
+    pub from: Vec<String>,
+    pub to: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -220,6 +237,7 @@ pub async fn install(
                 location: path(setup.location),
                 restart: setup.restart,
                 setup: false,
+                replaced: None,
             });
         }
         // Android asks the player to confirm installing an APK.
@@ -227,15 +245,19 @@ pub async fn install(
         progress(Progress { id: req.id.clone(), phase: "installing", received: 0, total: None, setup });
         let files = req.files_to_add.clone();
         let version = req.version.clone();
+        // A download that's a single program, kept as it is rather than unpacked.
+        let single = (!is_archive(&filename)).then(|| filename.clone());
         let out = staging.join("out");
         let dir = target.clone();
         let unpacked = out.clone();
-        // A download that's a Windows setup program is run, not kept as the app: it installs the app itself.
+        let run_setup = req.run_setup;
+        // A download that's a Windows setup program is run, not kept as the app: it installs the app itself. Unless the
+        // player turned that off: then it's kept, as any other file.
         let installer = tokio::task::spawn_blocking(move || -> Result<Option<(PathBuf, crate::setup::Kind)>, String> {
             extract(&file, &filename, &unpacked)?;
             flatten(&unpacked).map_err(text)?;
             drop_records(&unpacked);
-            Ok(if cfg!(windows) { crate::setup::installer_in(&unpacked) } else { None })
+            Ok(if cfg!(windows) && run_setup { crate::setup::installer_in(&unpacked) } else { None })
         })
         .await
         .map_err(text)??;
@@ -264,24 +286,45 @@ pub async fn install(
                     location: (!setup.here).then(|| path(setup.location)),
                     restart: false,
                     setup: true,
+                    replaced: None,
                 });
             }
         }
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let replaced = tokio::task::spawn_blocking(move || -> Result<Option<Replaced>, String> {
             // On Android an archive is only an app with an APK in it: one without (another system's build the player
             // picked) fails before it's put in the folder.
             #[cfg(target_os = "android")]
             if crate::android::apk_in(&out).is_none() {
                 return Err("This download has no Android app (APK) in it. Pick another of the release's files.".into());
             }
+            // A single program goes in without its release's version in its name, so the next update replaces it in
+            // place and a shortcut to it keeps working.
+            let single = single.map(|name| match without_version(&name, &version) {
+                Some(stable) if fs::rename(out.join(&name), out.join(&stable)).is_ok() => stable,
+                _ => name,
+            });
             // This release's Flatpak bundle, where it lands: not one an earlier build left in the folder.
             let bundle = crate::flatpak::bundle_in(&out).and_then(|b| b.strip_prefix(&out).ok().map(|rel| dir.join(rel)));
             // Marked as Quiver's before anything goes in, so an install cut short can still be retried or removed.
             fs::create_dir_all(&dir).map_err(text)?;
+            let previous = fs::read_to_string(dir.join(VERSION_FILE)).unwrap_or_default();
             if !dir.join(VERSION_FILE).exists() {
                 fs::write(dir.join(VERSION_FILE), "").map_err(text)?;
             }
             merge(&out, &dir).map_err(text)?;
+            // Earlier releases' copies of the program, which this one's is in place of now: Play would find one of
+            // them first, and every version would stay. Taken away only once this one is in.
+            let replaced = single.and_then(|to| {
+                let from: Vec<String> = replaced_programs(&dir, previous.trim(), &to)
+                    .into_iter()
+                    .filter(|name| {
+                        let path = dir.join(name);
+                        writable(&path);
+                        fs::remove_file(&path).is_ok()
+                    })
+                    .collect();
+                (!from.is_empty()).then_some(Replaced { from, to })
+            });
             // A Flatpak bundle is installed for the player; Play then runs it with flatpak. A build that isn't one (the
             // Windows build in place of a Flatpak, say) is what Play runs instead.
             if cfg!(target_os = "linux") {
@@ -304,7 +347,8 @@ pub async fn install(
                 fs::write(dir.join(crate::android::FILE), installed?.package_name).map_err(text)?;
             }
             set_files(&dir, &files, &[])?;
-            fs::write(dir.join(VERSION_FILE), &version).map_err(text)
+            fs::write(dir.join(VERSION_FILE), &version).map_err(text)?;
+            Ok(replaced)
         })
         .await
         .map_err(text)??;
@@ -317,6 +361,7 @@ pub async fn install(
             location: None,
             restart: false,
             setup: false,
+            replaced,
         })
     }
     .await;
@@ -355,6 +400,12 @@ pub fn may_install_into(dir: &Path) -> bool {
 /// apps folder is one, whether it was brought in with its own path or became one of the apps folder's.
 pub fn is_install(dir: &Path) -> bool {
     dir.join(VERSION_FILE).is_file() || dir.join("version.txt").is_file()
+}
+
+/// Records the release the player says a folder holds in its version file, as installing that release does: the
+/// folder is then an install of it, and locating it again keeps the version (v3.rs `existing`).
+pub fn mark_version(dir: &Path, version: &str) -> Result<(), String> {
+    fs::write(dir.join(VERSION_FILE), version).map_err(text)
 }
 
 #[cfg(test)]
@@ -432,8 +483,14 @@ pub async fn fetch_to_cache(req: InstallRequest, mut cancel: tokio::sync::watch:
     let file = incoming.join(&filename);
     let result = async {
         let stop = std::pin::pin!(cancel.wait_for(|c| *c));
-        let hash = match futures_util::future::select(std::pin::pin!(download(&req, &file, &progress)), stop).await {
-            futures_util::future::Either::Left((Err(_), _)) if !file.exists() => return Err(BLOCKED.to_string()),
+        // Blocked only when the file was there and went as it came: a host's 404, a refusal or no connection fail
+        // before anything is written, and say so as they would for an install.
+        let fetch = async {
+            let response = respond(&req).await?;
+            let written = tokio::fs::File::create(&file).await.map_err(text)?;
+            stream_to(&req, response, written, &progress).await.map_err(|e| if file.exists() { e } else { BLOCKED.to_string() })
+        };
+        let hash = match futures_util::future::select(std::pin::pin!(fetch), stop).await {
             futures_util::future::Either::Left((hash, _)) => hash?,
             futures_util::future::Either::Right(_) => return Err(CANCELLED.to_string()),
         };
@@ -469,7 +526,15 @@ fn incoming_dir(cache: &Path, app: &str, version: &str) -> PathBuf {
 
 /// Streams the file to disk, hashing as it goes; returns its SHA-256.
 async fn download(req: &InstallRequest, to: &Path, progress: &impl Fn(Progress)) -> Result<String, String> {
-    let client = reqwest::Client::builder().user_agent("QuiverLauncher/4").build().map_err(text)?;
+    let response = respond(req).await?;
+    let file = tokio::fs::File::create(to).await.map_err(text)?;
+    stream_to(req, response, file, progress).await
+}
+
+/// The host's answer for the file, ready to stream: fails with `MISSING` for a 404, or says why the host or the
+/// connection refused it. Nothing is written yet.
+async fn respond(req: &InstallRequest) -> Result<reqwest::Response, String> {
+    let client = crate::net::client_builder().user_agent("QuiverLauncher/4").build().map_err(text)?;
     let failed = |_| "The download failed. Check your connection and try again.".to_string();
     let token = req.github_token.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let mut request = client.get(&req.url);
@@ -491,23 +556,41 @@ async fn download(req: &InstallRequest, to: &Path, progress: &impl Fn(Progress))
     if !status.is_success() {
         return Err(refused(status, response.url()));
     }
+    Ok(response)
+}
+
+/// Writes the host's answer into `file`, hashing as it goes; returns its SHA-256.
+async fn stream_to(req: &InstallRequest, response: reqwest::Response, mut file: tokio::fs::File, progress: &impl Fn(Progress)) -> Result<String, String> {
     let total = response.content_length();
-    let mut file = tokio::fs::File::create(to).await.map_err(text)?;
     let mut hasher = Sha256::new();
-    let (mut received, mut reported) = (0u64, 0u64);
+    let mut received = 0u64;
+    let mut reported: Option<std::time::Instant> = None;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("The download stopped: {e}"))?;
         hasher.update(&chunk);
         file.write_all(&chunk).await.map_err(text)?;
         received += chunk.len() as u64;
-        if received - reported >= 256 * 1024 || Some(received) == total {
-            reported = received;
+        if progress_due(&mut reported, Some(received) == total) {
             progress(Progress { id: req.id.clone(), phase: "downloading", received, total, setup: false });
         }
     }
     file.flush().await.map_err(text)?;
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// How often a download's progress goes to the window. Each report draws the parts that show it again, so a fast
+/// download reporting every 256 KB (hundreds a second) kept the window too busy to answer the player.
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether a download's progress is due to go out: the first, the last, and then one every `PROGRESS_EVERY`.
+fn progress_due(last: &mut Option<std::time::Instant>, finished: bool) -> bool {
+    let now = std::time::Instant::now();
+    if finished || last.is_none_or(|at| now.duration_since(at) >= PROGRESS_EVERY) {
+        *last = Some(now);
+        return true;
+    }
+    false
 }
 
 /// How a tar archive is compressed.
@@ -576,9 +659,28 @@ pub(crate) fn named_for_contents(name: &str, file: &Path) -> Option<String> {
 
 pub(crate) fn extract(file: &Path, name: &str, out: &Path) -> Result<(), String> {
     unpack(file, name, out)?;
+    // A zip with only a tar in it, as GitHub's build artifacts wrap one to keep a Linux build's permissions
+    // (Bomberman 64 Recompiled's binary): the tar is what has the app.
+    if tarball(&name.to_lowercase()).is_none() {
+        if let Some(inner) = lone_tarball(out) {
+            let inner_name = inner.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            unpack(&inner, &inner_name, out)?;
+            fs::remove_file(&inner).map_err(text)?;
+        }
+    }
     #[cfg(unix)]
     open_up(out);
     Ok(())
+}
+
+/// The tar archive that's all a folder holds, if that's all it holds.
+fn lone_tarball(dir: &Path) -> Option<PathBuf> {
+    let mut entries = fs::read_dir(dir).ok()?.flatten();
+    let only = entries.next()?;
+    if entries.next().is_some() || !only.file_type().ok()?.is_file() {
+        return None;
+    }
+    tarball(&only.file_name().to_string_lossy().to_lowercase()).map(|_| only.path())
 }
 
 /// Lets the player into everything an archive unpacked and run its programs.
@@ -829,6 +931,96 @@ fn drop_records(out: &Path) {
     }
 }
 
+/// Whether `extract` unpacks a file of this name, rather than keeping it as it is: a single program.
+fn is_archive(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    tarball(&lower).is_some() || [".zip", ".7z", ".rar"].iter().any(|end| lower.ends_with(end))
+}
+
+/// Where in a name `start..end` stands as a word of its own: a separator or the name's edge on either side, and not
+/// the start of a longer number ("1.2" in "1.2.1" or "1.20").
+fn alone(name: &[u8], start: usize, end: usize) -> bool {
+    let separator = |i: usize| name.get(i).is_some_and(|c| b"-_. ".contains(c));
+    (start == 0 || separator(start - 1)) && (end == name.len() || (separator(end) && !(name[end] == b'.' && name.get(end + 1).is_some_and(u8::is_ascii_digit))))
+}
+
+/// `name` without its word at `start..end` and the separator before it (after it, at the start of the name); None
+/// when that leaves no name of its own (".exe").
+fn without_word(name: &str, start: usize, end: usize) -> Option<String> {
+    let rest = if start > 0 {
+        format!("{}{}", &name[..start - 1], &name[end..])
+    } else if end < name.len() && name.as_bytes()[end] != b'.' {
+        name[end + 1..].to_string()
+    } else {
+        return None;
+    };
+    (!rest.starts_with('.') && added_file_name(&rest).is_ok_and(|n| n == rest)).then_some(rest)
+}
+
+/// A program's name without its release's version, so each update replaces the one before in place:
+/// `game-0.4.8-linux.AppImage` for `v0.4.8` is `game-linux.AppImage`. Only the version being installed, with its "v"
+/// or without, standing as a word of its own; nothing guessed. None when the name doesn't have it, or would be left
+/// with no name of its own.
+pub(crate) fn without_version(name: &str, version: &str) -> Option<String> {
+    let version = version.trim();
+    let bare = version.strip_prefix(['v', 'V']).unwrap_or(version).to_ascii_lowercase();
+    if bare.is_empty() {
+        return None;
+    }
+    // Lowercased letter for letter, so it lines up with `name` byte for byte.
+    let lower = name.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let (at, _) = lower.match_indices(&bare).find(|&(at, _)| {
+        let start = if at > 0 && b[at - 1] == b'v' { at - 1 } else { at };
+        alone(b, start, at + bare.len()) || alone(b, at, at + bare.len())
+    })?;
+    let start = if at > 0 && b[at - 1] == b'v' && alone(b, at - 1, at + bare.len()) { at - 1 } else { at };
+    without_word(name, start, at + bare.len())
+}
+
+/// The words of a name that are versions, as `start..end`: "v" and a number ("v2", "v0.9.21"), or numbers with dots
+/// between ("0.4.8"). A lone number isn't one: "game-64.exe" is another program than "game.exe".
+fn versions_in(name: &str) -> Vec<(usize, usize)> {
+    let b = name.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let v = matches!(b[i], b'v' | b'V');
+        let digits = if v { i + 1 } else { i };
+        if !b.get(digits).is_some_and(u8::is_ascii_digit) || (i > 0 && b[i - 1].is_ascii_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let mut end = digits;
+        let mut dots = 0;
+        while end < b.len() && (b[end].is_ascii_digit() || (b[end] == b'.' && b.get(end + 1).is_some_and(u8::is_ascii_digit))) {
+            dots += usize::from(b[end] == b'.');
+            end += 1;
+        }
+        if (v || dots > 0) && alone(b, i, end) {
+            found.push((i, end));
+        }
+        i = end.max(i + 1);
+    }
+    found
+}
+
+/// The programs earlier releases put in the app's folder that `program`, this release's, takes the place of: a file
+/// whose name, with `previous` (the version installed before) or another version in it taken out, is `program`'s.
+fn replaced_programs(dir: &Path, previous: &str, program: &str) -> Vec<String> {
+    let is_program = |rest: Option<String>| rest.is_some_and(|rest| rest.eq_ignore_ascii_case(program));
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut found: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.eq_ignore_ascii_case(program))
+        .filter(|name| is_program(without_version(name, previous)) || versions_in(name).into_iter().any(|(start, end)| is_program(without_word(name, start, end))))
+        .collect();
+    found.sort();
+    found
+}
+
 /// Moves `from` into `to`, replacing files but keeping anything else in `to`
 /// (saves, configs, files the player added).
 fn merge(from: &Path, to: &Path) -> io::Result<()> {
@@ -890,8 +1082,11 @@ pub fn find_executable(dir: &Path, preferred: &[String], os: &str) -> Option<Pat
     if let Some(hit) = preferred_in(dir, &files, preferred) {
         return Some(hit.clone());
     }
+    // An AppImage's AppRun starts what's in the `usr` folder beside it. Without one, as a Birdman64 download has it
+    // beside its program, it ends at once: the program beside it is the game.
+    let stray_apprun = |p: &PathBuf, n: &str| n == "apprun" && !p.parent().is_some_and(|d| d.join("usr").is_dir());
     let helper = |n: &str| HELPERS.iter().any(|h| n.starts_with(h));
-    let linux = |p: &PathBuf, n: &str| n.ends_with(".appimage") || n.ends_with(".x86_64") || is_unix_binary(p);
+    let linux = |p: &PathBuf, n: &str| n.ends_with(".appimage") || n.ends_with(".x86_64") || (is_unix_binary(p) && !stray_apprun(p, n));
     // A Windows build's helper script (a run.sh beside its .exe) isn't the
     // game: with no Linux program here, there's none, and Wine runs the .exe.
     let scripts = files.iter().any(|p| linux(p, &name(p))) || !files.iter().any(|p| name(p).ends_with(".exe") && !helper(&name(p)));
@@ -932,10 +1127,37 @@ fn preferred_in<'a>(dir: &Path, files: &'a [PathBuf], preferred: &[String]) -> O
     let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     preferred.iter().find_map(|pattern| {
         let pattern = pattern.replace('\\', "/").to_lowercase();
-        let glob = glob::Pattern::new(&pattern).ok()?;
         let folder = pattern.contains('/');
-        files.iter().find(|p| glob.matches(&if folder { relative(p) } else { name(p) }))
+        // As written first, then as a single program's name is now that it goes in without its version.
+        std::iter::once(pattern.clone()).chain(without_wildcard(&pattern)).find_map(|pattern| {
+            let glob = glob::Pattern::new(&pattern).ok()?;
+            files.iter().find(|p| glob.matches(&if folder { relative(p) } else { name(p) }))
+        })
     })
+}
+
+/// A pattern with each of its `*` taken out, together with the separator before it (or after it, at the start of a
+/// name): `Game-*-x86_64.AppImage` is also `Game-x86_64.AppImage`. A single program goes in without its release's
+/// version (`without_version`), so the catalog's patterns written for the versioned names still find it. A `*` with no
+/// separator beside it (`*.exe`, `Game*.exe`) stands for more than a version and is left as it is.
+fn without_wildcard(pattern: &str) -> Vec<String> {
+    let separator = |c: u8| b"-_. ".contains(&c);
+    let b = pattern.as_bytes();
+    let start = pattern.rfind('/').map_or(0, |i| i + 1);
+    b.iter()
+        .enumerate()
+        .filter(|&(_, &c)| c == b'*')
+        .filter_map(|(i, _)| {
+            if i > start && separator(b[i - 1]) {
+                Some(format!("{}{}", &pattern[..i - 1], &pattern[i + 1..]))
+            } else if i == start && b.get(i + 1).is_some_and(|&c| c != b'.' && separator(c)) {
+                Some(format!("{}{}", &pattern[..i], &pattern[i + 2..]))
+            } else {
+                None
+            }
+        })
+        .filter(|rest| rest.len() > start && !rest[start..].starts_with('.'))
+        .collect()
 }
 
 /// Programs reported to the catalog at most, when none is its preferred one.
@@ -1147,6 +1369,16 @@ fn unrar_into(_file: &Path, _out: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn progress_goes_out_a_few_times_a_second_and_always_at_the_end() {
+        let mut last = None;
+        assert!(progress_due(&mut last, false), "the first");
+        assert!(!(0..1000).any(|_| progress_due(&mut last, false)), "not again straight away");
+        assert!(progress_due(&mut last, true), "the last, however soon");
+        std::thread::sleep(PROGRESS_EVERY);
+        assert!(progress_due(&mut last, false), "once the time is up");
+    }
+
     /// A one-request HTTP server on this computer: what `answer` says to the request it gets, which goes to `seen`.
     fn serve(answer: impl FnOnce(&str) -> String + Send + 'static) -> (u16, std::sync::mpsc::Receiver<String>) {
         use std::io::{Read, Write};
@@ -1162,6 +1394,16 @@ mod tests {
             seen.send(request).unwrap();
         });
         (port, heard)
+    }
+
+    #[test]
+    fn setup_programs_run_unless_the_player_turned_that_off() {
+        let base = serde_json::json!({ "id": "a", "url": "u", "filename": "f.zip", "folder": "a", "filesToAdd": [], "version": "1" });
+        let req: InstallRequest = serde_json::from_value(base.clone()).unwrap();
+        assert!(req.run_setup, "run when the launcher doesn't say");
+        let mut off = base;
+        off["runSetup"] = false.into();
+        assert!(!serde_json::from_value::<InstallRequest>(off).unwrap().run_setup);
     }
 
     fn fetch(url: String, github_token: Option<&str>, fallback_url: Option<String>) -> Result<String, String> {
@@ -1180,6 +1422,7 @@ mod tests {
             github_token: github_token.map(Into::into),
             fallback_url,
             cache: None,
+            run_setup: true,
         };
         let dir = tempfile::tempdir().unwrap();
         tauri::async_runtime::block_on(download(&req, &dir.path().join("game.zip"), &|_| {}))
@@ -1192,6 +1435,44 @@ mod tests {
         // Never out of the cache's folder, nor a name Windows refuses.
         assert_eq!(incoming_dir(cache, "../..", "v1/../../x"), cache.join(".incoming").join("_").join("v1_.._.._x"));
         assert_eq!(incoming_dir(cache, "", "CON"), cache.join(".incoming").join("app").join("version"));
+    }
+
+    #[test]
+    fn a_cache_fetch_that_fails_before_its_file_comes_says_why_not_that_it_was_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let request = |url: String| InstallRequest {
+            id: "gone".into(),
+            url,
+            filename: "Gone-Windows.zip".into(),
+            checksum: Some(format!("sha256:{}", "ab".repeat(32))),
+            folder: "gone-app".into(),
+            dir: None,
+            into: None,
+            files_to_add: vec![],
+            version: "1.0".into(),
+            preferred: vec![],
+            program: None,
+            github_token: None,
+            fallback_url: None,
+            cache: Some(crate::cache::CacheUse { dir: cache.to_string_lossy().into(), keep: true, app: "gone".into(), version: "1.0".into(), ..Default::default() }),
+            run_setup: true,
+        };
+        let fetch = |req| {
+            let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+            tauri::async_runtime::block_on(fetch_to_cache(req, cancelled, |_| {}))
+        };
+        // Gone from its host.
+        let (port, _) = serve(|_| "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+        assert_eq!(fetch(request(format!("http://127.0.0.1:{port}/Gone-Windows.zip"))), Err(MISSING.to_string()));
+        // Refused.
+        let (port, _) = serve(|_| "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+        let refused = fetch(request(format!("http://127.0.0.1:{port}/Gone-Windows.zip")));
+        assert!(refused.as_ref().is_err_and(|e| e != BLOCKED), "{refused:?}");
+        // No connection.
+        let offline = fetch(request("http://127.0.0.1:1/Gone-Windows.zip".into()));
+        assert!(offline.as_ref().is_err_and(|e| e != BLOCKED), "{offline:?}");
+        assert!(!cache.join(".incoming").join("gone-app").exists());
     }
 
     #[test]
@@ -1217,6 +1498,7 @@ mod tests {
             github_token: None,
             fallback_url: None,
             cache: Some(crate::cache::CacheUse { dir: cache.to_string_lossy().into(), keep: true, app: "bad".into(), version: "1.0".into(), ..Default::default() }),
+            run_setup: true,
         };
         let (_cancel, cancelled) = tokio::sync::watch::channel(false);
         // As Windows Defender does: the file goes as soon as it's written, from where it's named for its release.
@@ -1252,6 +1534,7 @@ mod tests {
             github_token: None,
             fallback_url: None,
             cache: Some(crate::cache::CacheUse { dir: cache.to_string_lossy().into(), keep: true, app: "app".into(), version: "v1.0".into(), source, ..Default::default() }),
+            run_setup: true,
         };
         let fetch = |req| {
             let (_cancel, cancelled) = tokio::sync::watch::channel(false);
@@ -1287,6 +1570,7 @@ mod tests {
             github_token: None,
             fallback_url: None,
             cache: Some(crate::cache::CacheUse { dir: cache.to_string_lossy().into(), keep, app: "cached-app".into(), version: "1.0".into(), ..Default::default() }),
+            run_setup: true,
         };
         let run = |req: InstallRequest| {
             let (_cancel, cancelled) = tokio::sync::watch::channel(false);
@@ -1398,6 +1682,106 @@ mod tests {
         // And uninstalling still removes them all.
         read_only(&to.join("Game.exe"));
         fs::remove_dir_all(&to).unwrap();
+    }
+
+    #[test]
+    fn a_single_program_goes_in_without_its_releases_version() {
+        for (name, version, stable) in [
+            ("gen1recomp-0.4.8-linux-x86_64.AppImage", "v0.4.8", Some("gen1recomp-linux-x86_64.AppImage")),
+            ("project-reclaimer-client-v0.9.21.exe", "v0.9.21", Some("project-reclaimer-client.exe")),
+            ("project-reclaimer-client-v0.9.21.exe", "0.9.21", Some("project-reclaimer-client.exe")),
+            ("Game_V2.exe", "v2", Some("Game.exe")),
+            ("Game 1.2", "1.2", Some("Game")),
+            ("1.2-Game.exe", "v1.2", Some("Game.exe")),
+            ("v1.2-Game.exe", "v1.2", Some("Game.exe")),
+            // Not there, or not as a word of its own.
+            ("Game.exe", "v1.2", None),
+            ("Game-1.2.1.exe", "v1.2", None),
+            ("Game-1.20.exe", "v1.2", None),
+            ("Game-x1.2.exe", "v1.2", None),
+            ("Gamedev1.2.exe", "v1.2", None),
+            // Nothing left but the extension.
+            ("v1.2.exe", "v1.2", None),
+            ("1.2", "1.2", None),
+            ("Game-1.2.exe", "", None),
+        ] {
+            assert_eq!(without_version(name, version).as_deref(), stable, "{name} at {version}");
+        }
+    }
+
+    #[test]
+    fn an_update_takes_away_only_earlier_releases_copies_of_its_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = "gen1recomp-linux-x86_64.AppImage";
+        let old = ["gen1recomp-0.4.6-linux-x86_64.AppImage", "gen1recomp-0.4.7-linux-x86_64.AppImage", "gen1recomp-v0.5-linux-x86_64.AppImage", "0.4.5-gen1recomp-linux-x86_64.AppImage"];
+        let others = [
+            program,
+            // Another program, a number that isn't a version, the player's own files, another system's build.
+            "gen1recomp-64-linux-x86_64.AppImage",
+            "gen1recomp-0.4.7-linux-x86_64.AppImage.bak",
+            "gen1recomp-0.4.7-windows-x86_64.exe",
+            "saves-0.4.7.zip",
+        ];
+        for name in old.iter().chain(&others) {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        fs::create_dir(dir.path().join("gen1recomp-0.4.7-linux-x86_64")).unwrap();
+        let mut old = old.map(String::from).to_vec();
+        old.sort();
+        assert_eq!(replaced_programs(dir.path(), "v0.4.7", program), old);
+        // A previous version that isn't shaped like one is still known by the release it was.
+        fs::write(dir.path().join("gen1recomp-nightly-linux-x86_64.AppImage"), "").unwrap();
+        assert!(replaced_programs(dir.path(), "nightly", program).contains(&"gen1recomp-nightly-linux-x86_64.AppImage".to_string()));
+        assert!(!replaced_programs(dir.path(), "", program).contains(&"gen1recomp-nightly-linux-x86_64.AppImage".to_string()));
+    }
+
+    #[test]
+    fn updating_a_single_program_replaces_it_in_place() {
+        let apps = tempfile::tempdir().unwrap();
+        let dir = apps.path().join("gen1recomp");
+        fs::create_dir_all(&dir).unwrap();
+        // Installed before Quiver dropped the version: two releases' programs, and the player's saves beside them.
+        for name in ["gen1recomp-0.4.6-linux-x86_64.AppImage", "gen1recomp-0.4.7-linux-x86_64.AppImage", "saves.dat"] {
+            fs::write(dir.join(name), "old").unwrap();
+        }
+        fs::write(dir.join(VERSION_FILE), "v0.4.7").unwrap();
+        let update = |version: &str, filename: &str| {
+            let (port, _) = serve(|_| "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nnew".into());
+            let req = InstallRequest {
+                id: "github:bryanthaboi/gen1recomp".into(),
+                url: format!("http://127.0.0.1:{port}/file"),
+                filename: filename.into(),
+                checksum: None,
+                folder: "gen1recomp".into(),
+                dir: Some(dir.to_string_lossy().into()),
+                into: None,
+                files_to_add: vec![],
+                version: version.into(),
+                preferred: vec![],
+                program: None,
+                github_token: None,
+                fallback_url: None,
+                cache: None,
+                run_setup: true,
+            };
+            let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+            tauri::async_runtime::block_on(install(apps.path(), req, cancelled, |_| {})).unwrap()
+        };
+        let installed = update("v0.4.8", "gen1recomp-0.4.8-linux-x86_64.AppImage");
+        let program = "gen1recomp-linux-x86_64.AppImage";
+        assert_eq!(
+            installed.replaced,
+            Some(Replaced { from: vec!["gen1recomp-0.4.6-linux-x86_64.AppImage".into(), "gen1recomp-0.4.7-linux-x86_64.AppImage".into()], to: program.into() })
+        );
+        let mut left: Vec<String> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, [VERSION_FILE, program, "saves.dat"]);
+        assert_eq!(fs::read_to_string(dir.join(program)).unwrap(), "new");
+        assert_eq!(find_executable(&dir, &[], "linux").unwrap(), dir.join(program));
+        // The next one goes over it, under the same name: nothing to take away.
+        assert_eq!(update("v0.4.9", "gen1recomp-0.4.9-linux-x86_64.AppImage").replaced, None);
+        assert_eq!(fs::read_to_string(dir.join(VERSION_FILE)).unwrap(), "v0.4.9");
+        assert!(dir.join(program).is_file() && dir.join("saves.dat").is_file());
     }
 
     #[test]
@@ -1587,6 +1971,32 @@ mod tests {
     }
 
     #[test]
+    fn the_catalogs_pattern_for_versioned_names_finds_a_program_without_its_version() {
+        for (pattern, stable) in [
+            ("SplosionMan-x86_64-*.AppImage", Some("SplosionMan-x86_64.AppImage")),
+            ("Game-*-x86_64.AppImage", Some("Game-x86_64.AppImage")),
+            ("*-Game.exe", Some("Game.exe")),
+            ("bin/Game_*.exe", Some("bin/Game.exe")),
+            // A `*` with no separator beside it, or one that leaves no name, stands for more than a version.
+            ("Game*.exe", None),
+            ("*.exe", None),
+            ("Game.exe", None),
+        ] {
+            assert_eq!(without_wildcard(pattern).first().map(String::as_str), stable, "{pattern}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let program = without_version("SplosionMan-x86_64-2.3.5.AppImage", "v2.3.5").unwrap();
+        fs::write(dir.path().join(&program), "").unwrap();
+        fs::write(dir.path().join("other-x86_64.AppImage"), "").unwrap();
+        let preferred = ["SplosionMan-x86_64-*.AppImage".to_string()];
+        assert_eq!(find_executable(dir.path(), &preferred, "linux"), Some(dir.path().join(&program)));
+        assert_eq!(preferred_missed(dir.path(), &preferred, "linux"), None, "not reported to the catalog as missing");
+        // A copy an older launcher left under its versioned name still matches the pattern as written, first.
+        fs::write(dir.path().join("SplosionMan-x86_64-2.3.4.AppImage"), "").unwrap();
+        assert_eq!(find_executable(dir.path(), &preferred, "linux"), Some(dir.path().join("SplosionMan-x86_64-2.3.4.AppImage")));
+    }
+
+    #[test]
     fn picks_the_game_over_the_helpers_beside_it() {
         let pick = |folder: &str, files: &[&str]| {
             let root = tempfile::tempdir().unwrap();
@@ -1672,6 +2082,21 @@ mod tests {
         // An .app comes first.
         fs::create_dir(dir.path().join("Game.app")).unwrap();
         assert_eq!(find_executable(dir.path(), &[], "macos"), Some(dir.path().join("Game.app")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_apprun_without_its_appdir_isnt_the_game() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["AppRun", "birdman64"] {
+            fs::write(dir.path().join(name), "").unwrap();
+            fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(find_executable(dir.path(), &[], "linux"), Some(dir.path().join("birdman64")));
+        // In an AppDir, it's what starts the app.
+        fs::create_dir_all(dir.path().join("usr/bin")).unwrap();
+        assert_eq!(find_executable(dir.path(), &[], "linux"), Some(dir.path().join("AppRun")));
     }
 
     #[test]
@@ -1767,6 +2192,31 @@ mod tests {
                 assert_eq!(fs::metadata(out.join("game.sh")).unwrap().permissions().mode() & 0o111, 0o111, "{name} keeps the program runnable");
             }
         }
+        // A zip with only the tar in it, as a GitHub build artifact: the tar is unpacked too, and not kept.
+        let wrapped = {
+            let mut w = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+            w.start_file("Game-linux.tar.gz", zip::write::SimpleFileOptions::default()).unwrap();
+            io::Write::write_all(&mut w, &gz).unwrap();
+            w.finish().unwrap().into_inner()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Game-linux.zip");
+        fs::write(&file, &wrapped).unwrap();
+        let out = dir.path().join("out");
+        extract(&file, "Game-linux.zip", &out).unwrap();
+        flatten(&out).unwrap();
+        assert_eq!(fs::read_to_string(out.join("data/level1.dat")).unwrap(), "level");
+        assert!(!out.join("Game-linux.tar.gz").exists());
+        // Beside other files, a tar is one of the app's files, kept as it is.
+        let mut w = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for name in ["Game-linux.tar.gz", "readme.txt"] {
+            w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            io::Write::write_all(&mut w, &gz).unwrap();
+        }
+        fs::write(&file, w.finish().unwrap().into_inner()).unwrap();
+        let out = dir.path().join("out2");
+        extract(&file, "Game-linux.zip", &out).unwrap();
+        assert!(out.join("Game-linux.tar.gz").is_file());
         // Something else is a single program, not an archive.
         assert_eq!(tarball("game.x86_64"), None);
         assert_eq!(tarball("Game.tar.zst"), Some(Tarball::Zstd));

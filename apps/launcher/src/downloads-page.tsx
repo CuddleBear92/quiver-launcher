@@ -11,8 +11,8 @@ import { Trans } from "@lingui/react/macro";
 import { i18n } from "@quiverlauncher/i18n";
 import type { Entry } from "@quiverlauncher/api";
 import { Artwork, cardSources, coverOf } from "@quiverlauncher/ui";
-import { updateFor, useLauncher } from "./store";
-import { downloadsLine, downloadsOf, sizeLabel, type Downloads } from "./downloads";
+import { updateFor, useJobs, useLauncher } from "./store";
+import { downloadsLine, downloadsOf, leftOutOfUpdateAll, offersUpdates, sizeLabel, updateAllLabel, updateAllOf, updateKeysOf, type Downloads } from "./downloads";
 import { LauncherNotes, useLauncherUpdate } from "./update";
 import { namesOf } from "./library-tile";
 import { withOverrides } from "./library";
@@ -26,7 +26,8 @@ import { clearCacheFiles, fetchNow, useFetchState, type CacheFile } from "./cach
 
 /** What's downloading and waiting, and the apps by the player's names for them. */
 function useDownloads() {
-  const { library, catalog, installs, jobs, settings } = useLauncher();
+  const { library, catalog, installs, settings } = useLauncher();
+  const jobs = useJobs();
   const launcher = useLauncherUpdate();
   const downloads = downloadsOf(library, jobs, installs, catalog, settings.hidden);
   const entryOf = (id: string): Entry | undefined => catalog[id] && withOverrides(catalog[id], library.find((i) => i.id === id)?.overrides);
@@ -88,8 +89,9 @@ export function DownloadsButton({ open, onOpen }: { open: boolean; onOpen: () =>
 
 /**
  * Above the library and Browse while something downloads or has an update;
- * the updates can be put away until another one comes. A download that
- * didn't finish says so on its card, and counts on the Downloads button.
+ * the updates can be put away until another one comes, even after a restart,
+ * or not offered here at all (Settings, Updates). A download that didn't
+ * finish says so on its card, and counts on the Downloads button.
  */
 export function DownloadsStrip({
   onOpen,
@@ -103,18 +105,18 @@ export function DownloadsStrip({
   offerUpdates?: boolean;
 }) {
   const { downloads, jobs, name } = useDownloads();
-  const { catalog, get } = useLauncher();
-  const [putAway, setPutAway] = useState("");
+  const { catalog, installs, get, settings, setSettings } = useLauncher();
   if (active !== downloads.active.length > 0) return null;
-  const key = downloads.updates.join(" ");
-  const updates = offerUpdates && Boolean(key) && key !== putAway;
+  const keys = updateKeysOf(downloads.updates, catalog, installs);
+  const updates = offerUpdates && !settings.updatesBannerOff && offersUpdates(keys, settings.updatesPutAway);
   const lines = downloadsLine({ ...downloads, failed: [] }, jobs, name, updates);
   if (!lines.length) return null;
   return (
     <div className="banner downloads-strip" role="status" aria-label={t`Downloads`}>
       <p>{lines.join(" ")}</p>
-      {updates && (
-        <button className="primary" onClick={() => downloads.updates.forEach((id) => void get(catalog[id]))}>
+      {/* Not for apps whose update opens a setup window: those wait for the player, so they're updated one at a time. */}
+      {updates && updateAllOf(downloads.updates, installs).length > 0 && (
+        <button className="primary" onClick={() => updateAllOf(downloads.updates, installs).forEach((id) => void get(catalog[id]))}>
           {downloads.updates.length === 1 ? t({ message: "Update", comment: "Button: update the one app with an update" }) : t`Update all`}
         </button>
       )}
@@ -126,7 +128,7 @@ export function DownloadsStrip({
         </span>
       </button>
       {updates && !downloads.active.length && (
-        <button onClick={() => setPutAway(key)}>
+        <button onClick={() => setSettings((s) => ({ ...s, updatesPutAway: keys }))}>
           <X size={15} className="strip-icon" aria-hidden="true" />
           <span className="strip-label">
             <Trans>Not now</Trans>
@@ -174,7 +176,10 @@ export function DownloadsPage({
   const now: string[] = [...downloads.active, ...downloads.failed];
   // One downloading again shows under Downloading only.
   const done = finished.filter((f) => entryOf(f.id) && installs[f.id] && !now.includes(f.id));
-  const updateCount = downloads.updates.length;
+  // Update all leaves out apps whose update opens a setup window, which waits for the player.
+  const updateAll = updateAllOf(downloads.updates, installs);
+  const updateCount = updateAll.length;
+  const bySetup = downloads.updates.length - updateCount;
   const newest = launcher.available?.version;
   const yours = config.version;
   /** `button` in place of the app's usual one: Update for one waiting, Play for one that's done. */
@@ -219,7 +224,9 @@ export function DownloadsPage({
                   : t`Didn't finish`
                 : going.phase === "installing"
                   ? t`Installing`
-                  : size
+                  : going.phase === "waiting"
+                    ? t`Waiting its turn`
+                    : size
                     ? t`${received} of ${size}`
                     : going.received
                       ? t`${received} so far`
@@ -237,13 +244,15 @@ export function DownloadsPage({
         title={t`Updates available`}
         count={downloads.updates.length + (launcher.available ? 1 : 0)}
         tools={
-          downloads.updates.length > 1 && (
-            <button className="primary" onClick={() => downloads.updates.forEach((id) => void get(catalog[id]))}>
-              <Trans>Update all ({updateCount})</Trans>
+          downloads.updates.length > 1 &&
+          updateCount > 0 && (
+            <button className="primary" onClick={() => updateAll.forEach((id) => void get(catalog[id]))}>
+              {updateAllLabel(updateCount)}
             </button>
           )
         }
       >
+        {downloads.updates.length > 1 && bySetup > 0 && <p className="muted update-all-note">{leftOutOfUpdateAll(bySetup)}</p>}
         {downloads.updates.length || launcher.available ? (
           <ul>
             {launcher.available && (

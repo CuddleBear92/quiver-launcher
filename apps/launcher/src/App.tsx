@@ -1,37 +1,46 @@
 import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowUp, BookOpen, Save, ChevronDown, Cloud, CircleArrowDown, CircleCheck, CirclePlay, CircleUser, Compass, Disc3, Download, Eye, EyeOff, FolderInput, FolderOpen, FolderPen, FolderSearch, FolderSync, History, Info, MessagesSquare, LayoutGrid, Library, LogOut, PanelLeft, Mail, PackagePlus, Pencil, Pin, Play, Plus, Search, SettingsIcon, RotateCcw, ShieldAlert, ShieldCheck, ShieldX, SlidersHorizontal, Smile, Trash2, TriangleAlert, Tv, Wrench, X } from "lucide-react";
-import type { AppQuery, Asset, Entry, GameMatch, Os, Page, ProjectType } from "@quiverlauncher/api";
+import { ArrowLeft, ArrowUp, BookOpen, Save, ChevronDown, Cloud, CircleArrowDown, CircleCheck, CirclePlay, CircleUser, Compass, Disc3, Download, Eye, EyeOff, FolderInput, FolderOpen, FolderPen, FolderSearch, FolderSync, History, Info, MessagesSquare, LayoutGrid, Library, LogOut, PanelLeft, Mail, MoreHorizontal, Flag, Package, PackagePlus, Pencil, Pin, Play, Plus, Search, Settings2, SettingsIcon, RefreshCw, RotateCcw, ShieldAlert, ShieldCheck, ShieldX, SlidersHorizontal, Smile, Trash2, TriangleAlert, Tv, Wrench, X } from "lucide-react";
+import { ApiError, type AppQuery, type Asset, type Entry, type GameMatch, type Os, type Page, type ProjectType } from "@quiverlauncher/api";
 import { msg, plural, t } from "@lingui/core/macro";
 import { Plural, Trans } from "@lingui/react/macro";
 import { i18n } from "@quiverlauncher/i18n";
 import type { MessageDescriptor } from "@lingui/core";
-import { Artwork, EntryCard, OS_NAMES, PlatformIcons, ReleaseBadge, SourcedImage, heroSources } from "@quiverlauncher/ui";
-import { PORTABLE_FILE, availableOn, canGet, catalogOs, declinedUpdate, earlyGetOffer, earlyOffer, filesAddable, folderNameOf, hasUpdate, locatable, movable, noProgram, pulledVerified, renamable, rootOf, samePath, skipped, stillWaiting, tvModeOn, updateFor, updatesByItself, updatesOf, useLauncher, type AppMove, type Choice } from "./store";
+import { Artwork, OS_NAMES, PlatformIcons, ReleaseBadge, SourcedImage, cardSources, tagLabel, warmImage } from "@quiverlauncher/ui";
+import { PORTABLE_FILE, availableOn, canGet, catalogOs, declinedUpdate, earlyGetOffer, earlyOffer, filesAddable, folderNameOf, hasUpdate, locatable, movable, noProgram, pulledVerified, renamable, rootOf, samePath, setupBatch, skipped, stillWaiting, tvModeOn, updateFor, updatesByItself, updatesOf, useJob, useLauncher, KeptLauncher, versionKnown, type AppMove, type Choice, type SetupAsking } from "./store";
 import { TabPrompt } from "./pad-hints";
+import { TabScroller } from "./tab-scroller";
 import { Dialog, FilterPill, LibraryPage, MultiPill, Popover, consoleOptions, filterLabel, pickedLabel, projectTypeOptions, withOverrides, type MultiOption } from "./library";
-import { BrowseCardOptions, useBrowseCards, useLibraryView, useSidebarFits } from "./library-view";
+import { BrowseCardOptions, browseCardSource, useBrowseCards, useLibraryView, useSidebarFits } from "./library-view";
 import { DownloadsButton, DownloadsPage, DownloadsStrip, SidebarDownloads } from "./downloads-page";
-import { VersionsDialog, PanelFormHead, ProjectDetails, Readme, ReleasesTab, RepositoryLink, Shortcuts, Consoles, Tags, Versions, checkingOf, foldersOn, hoursFrom, scanText, useAppDetail, useListed, useReleaseHistory, useReleases } from "./detail";
+import { VersionsDialog, PanelFormHead, ProjectDetails, isFeatureTag, Readme, ReleasesTab, RepositoryLink, Shortcuts, Consoles, Tags, Versions, checkingOf, foldersOn, hoursFrom, prefetchHistory, scanText, useAppDetail, useListed, useReleaseHistory, useReleases } from "./detail";
 import { UpdateBanner, useUpdateCheck } from "./update";
 import { useAnnouncementsCheck } from "./announcements";
 import { AnnouncementBanner, AnnouncementsButton, AnnouncementsDialog, useTidyDismissals } from "./announcements-ui";
+import { useShortcutUpgrade } from "./shortcut-upgrade";
 import { LaunchOptionsButton, outsideFolder } from "./launch-options";
 import { AddFilesButton, AddFilesDialogBody } from "./app-files";
 import { versionLabel, wayOffLabel } from "./versions";
-import { FeedbackBox, FeedbackTab, useOwnFeedback, type Intent } from "./feedback";
-import { CommunityButton, CommunityPage, DiscussionNavProvider, DiscussionPage, DiscussionsTab, useDiscussionCount } from "./discussions";
-import { CorrectionStatusPanel, ReportProblem } from "./correction";
+import { FeedbackBox, FeedbackTab, HowItRuns, useOwnFeedback, type Intent } from "./feedback";
+import { CommunityButton, CommunityPage, DiscussionNavProvider, DiscussionsTab, ThreadDetails, useDiscussionCount, useDiscussionsAhead, useThread } from "./discussions";
+import { useWiderThan } from "./wide";
+import { CorrectionStatusPanel, useReportProblem } from "./correction";
 import { GamePage, GamesSection, gameVersionLabel, type GameLink } from "./game";
-import { WaysToPlay } from "./ways-to-play";
-import { Discover, MoreLikeThis } from "./discover";
+import { WaysToPlay, prefetchWaysToPlay } from "./ways-to-play";
+import { Discover, MoreLikeThis, launcherHero, prefetchBrowse, prefetchMoreLikeThis } from "./discover";
+import { prefetchApp, prefetchGame, prefetchReviews } from "./app-memory";
+import { KeptScreen } from "./kept-screen";
+import { keepGames, keepGrid, keptEntry, keptGames, keptGrid } from "./browse-memory";
 import { ErrorBoundary } from "./boundary";
-import { FORWARD, pageArea, toTop } from "./spatial";
+import { FORWARD, focusShownPage, pageArea, toTop } from "./spatial";
 import { track, trackScreen } from "./telemetry";
+import { useEnterOnChange } from "./motion";
 import { TelemetryNotice, useTelemetrySetup } from "./telemetry-ui";
 import { managesCatalog, useAccount, type CatalogDefaults } from "./account";
 import { native } from "./native";
 import { sizeLabel } from "./downloads";
 import { correctionClient } from "./corrections";
+import { GameFailedPrompt } from "./game-report-prompt";
+import { PortPreparePrompt } from "./port-prepare";
 import { isCustom, isLocal, isOwn } from "./custom";
 import { ArtFields, artValues, artValuesOk, fromArtValues } from "./custom-art";
 import { AddApp, ChangeGame, LinkToCatalog } from "./own";
@@ -50,14 +59,18 @@ import { Setup, showsSetup } from "./setup";
 import { savesChanged, savesOf, savesOn } from "./saves";
 import type { CloudUsage } from "./cloud-saves";
 import { SavesTab } from "./saves-tab";
+import { PortSettingsTab, usePortSettings } from "./port-settings";
 import { FilePicker } from "./file-picker";
-import { BrowseMenu, fileName } from "./card-menu";
+import { BrowseMenu, fileName, menuArrows } from "./card-menu";
 import { browseShown, hiddenMatches, toggleHidden, type HiddenView } from "./browse-hidden";
+import { BrowseTickArea, TickableCard } from "./browse-ticking";
 import { closesOutside } from "./overlay";
 import { OwnCopyChips, OwnCopyPrompt } from "./own-copy-setup";
 import { copiesNeeded } from "./own-copy";
 import { GameCopiesNotice } from "./own-copy-settings";
 import { AppUpdatesNotice } from "./app-updates";
+import { ReleaseFiles } from "./release-files";
+import { installedFormat, type LinuxFormat } from "./assets";
 
 type Tab = "library" | "browse";
 /** A page over the library or catalog: an app's, an original game's, Downloads or Settings. */
@@ -67,10 +80,10 @@ type View =
   | { kind: "app"; entry: Entry; at?: PageAt }
   | { kind: "game"; game: GameLink }
   | { kind: "downloads" }
-  | { kind: "settings"; section?: "library" | "copies" | "cloud" | "updates" }
-  | { kind: "community" }
-  | { kind: "discussion"; id: string };
-const viewKey = (v: View) => (v.kind === "app" ? `app:${v.entry.id}` : v.kind === "game" ? `game:${v.game.slug}` : v.kind === "discussion" ? `discussion:${v.id}` : v.kind);
+  | { kind: "settings"; section?: "library" | "copies" | "cloud" | "updates"; anchor?: "v3" }
+  // A discussion opens in Community, at it, from wherever there's a link to one (a followed one's, the site's).
+  | { kind: "community"; thread?: string };
+const viewKey = (v: View) => (v.kind === "app" ? `app:${v.entry.id}` : v.kind === "game" ? `game:${v.game.slug}` : v.kind);
 const shorten = (text: string) => (text.length > 40 ? `${text.slice(0, 39).trimEnd()}…` : text);
 /** "v1.2" for "1.2" or "v1.2": releases are tagged either way. */
 /** "v1.2" and "1.2" are the same release. */
@@ -84,12 +97,13 @@ export function App() {
   useTray();
   useDiscordPresence();
   useDownloadCache();
-  const { library, client, settings, setSettings, config, catalog } = useLauncher();
+  const { library, client, settings, setSettings, config, catalog, catalogTotal, consoles, remember, setNotice } = useLauncher();
   // TV mode, a larger look over the library and Browse: turned on, or by itself in Steam's Game Mode.
   const tv = tvModeOn(settings, config);
   const setTv = (on: boolean) => setSettings({ ...settings, tvMode: on ? "on" : "off" });
   useAnnouncementsCheck(client);
   useTidyDismissals();
+  useShortcutUpgrade();
   // A new player starts in the catalog; everyone else in their library.
   const [tab, setTab] = useState<Tab>(library.length ? "library" : "browse");
   // Pages opened from the list, each over the one before: Back goes down one.
@@ -97,6 +111,8 @@ export function App() {
   const [search, setSearch] = useState("");
   // Browse's filters as the player picked them, kept while they're in the library: Browse starts again from them.
   const [browseKept, setBrowseKept] = useState<KeptBrowse | null>(null);
+  // Browse, once shown, is kept while the player is in the library, as the library is while they're in Browse (kept-screen.tsx).
+  const [browseShown, setBrowseShown] = useState(tab === "browse");
   const [signingIn, setSigningIn] = useState(false);
   // Read before this start counts as one (useTelemetrySetup).
   const [settingUp, setSettingUp] = useState(() => showsSetup(settings));
@@ -111,8 +127,9 @@ export function App() {
     setStack((s) => {
       covered.current[s.length] = here;
       // A page already open further down is gone back to, so the stack stays short.
+      // Community, gone back to for a discussion, opens at it.
       const i = s.findIndex((v) => viewKey(v) === viewKey(view));
-      return i >= 0 ? s.slice(0, i + 1) : [...s, view];
+      return i < 0 ? [...s, view] : view.kind === "community" && view.thread ? [...s.slice(0, i), view] : s.slice(0, i + 1);
     });
   }, []);
   const open = useCallback(
@@ -127,7 +144,7 @@ export function App() {
   const openDownloads = useCallback(() => open({ kind: "downloads" }), [open]);
   const openSettings = useCallback(() => open({ kind: "settings" }), [open]);
   const openCommunity = useCallback(() => open({ kind: "community" }), [open]);
-  const openDiscussion = useCallback((id: string) => open({ kind: "discussion", id }), [open]);
+  const openDiscussion = useCallback((id: string) => open({ kind: "community", thread: id }), [open]);
   // A discussion's app name opens that app's Discussions; an app not in the catalog loaded here is asked for by its slug.
   const openAppDiscussions = useCallback(
     async (entryId: string, slug?: string) => {
@@ -136,6 +153,31 @@ export function App() {
     },
     [catalog, client, openApp],
   );
+  // A quiverlauncher:// link, as Open in Quiver Launcher on an app's page on quiverlauncher.com makes (links.rs): that
+  // app's page, over whatever is showing. Those that came while the page loaded are taken now.
+  const catalogNow = useRef(catalog);
+  catalogNow.current = catalog;
+  useEffect(() => {
+    const follow = async () => {
+      for (const link of await native.takeLinks().catch(() => [])) {
+        if (link.kind !== "app") continue;
+        const { slug } = link;
+        let failed: unknown;
+        const entry =
+          Object.values(catalogNow.current).find((e) => e.slug === slug) ??
+          (await client.app(slug).then(
+            (d) => d.entry,
+            (e: unknown) => void (failed = e),
+          ));
+        if (entry) openApp(entry);
+        else if (failed instanceof ApiError && failed.status === 404) setNotice(t`Quiver's catalog has no app at that address.`, { stays: true });
+        else setNotice(t`Couldn't reach quiverlauncher.com. Check your connection and try again.`, { stays: true });
+      }
+    };
+    void follow();
+    const listening = native.onLinks(() => void follow());
+    return () => void listening.then((stop) => stop());
+  }, [client, openApp, setNotice]);
   const discussionNav = useMemo(
     () => ({ openDiscussion, openCommunity, openApp: openAppDiscussions, signIn: () => setSigningIn(true) }),
     [openDiscussion, openCommunity, openAppDiscussions],
@@ -165,8 +207,17 @@ export function App() {
     const next = ahead.current.pop();
     if (next) push(next);
   }, [push, library]);
+  // Where each of Library and Browse was scrolled to when the player left it: switching back finds it there.
+  const tabScroll = useRef<Partial<Record<Tab, number>>>({});
+  const scrollTo = useRef<number | null>(null);
   const switchTab = (next: Tab) => {
+    if (next !== tab) {
+      // Under a page, the tab was where the first page opened from it.
+      tabScroll.current[tab] = stack.length ? (covered.current[0]?.y ?? 0) : pageArea().scrollTop;
+      scrollTo.current = tabScroll.current[next] ?? 0;
+    }
     setTab(next);
+    if (next === "browse") setBrowseShown(true);
     setStack([]);
     covered.current = [];
     ahead.current = [];
@@ -177,7 +228,8 @@ export function App() {
     depth.current = stack.length;
     const at = back ? covered.current[stack.length] : undefined;
     // Braces matter: scrollTo returns a Promise in newer WebView2, and an effect's return value is its cleanup.
-    pageArea().scrollTo(0, at?.y ?? 0);
+    pageArea().scrollTo(0, at?.y ?? scrollTo.current ?? 0);
+    scrollTo.current = null;
     if (at?.focus instanceof HTMLElement && at.focus.isConnected) at.focus.focus({ preventScroll: true });
   }, [stack]);
   // Escape, or a controller's Back, goes back a page; an open dialog takes it instead.
@@ -201,6 +253,71 @@ export function App() {
     return () => window.removeEventListener(FORWARD, onForward);
   }, [goForward]);
   const top = stack.at(-1);
+  // Browse's front page brought ahead while the player is in the library, once the consoles (its shelves) are known
+  // and the library has settled: Browse then shows whole at once (discover.tsx, browse-memory.ts).
+  const prefetched = useRef(false);
+  useEffect(() => {
+    if (prefetched.current || tab !== "library" || !consoles.length || tvModeOn(settings, config)) return;
+    const later = window.setTimeout(() => {
+      prefetched.current = true;
+      void prefetchBrowse({ client, os: config.os, consoles, remember, cardSource: (entry) => browseCardSource(settings.browseCards, entry) });
+    }, 1500);
+    return () => window.clearTimeout(later);
+  }, [tab, consoles.length, client]); // eslint-disable-line react-hooks/exhaustive-deps
+  // An app's page asked for ahead while the pointer or the focus rests on its card, row or Discover slide a moment, so
+  // it opens whole (app-memory.ts): its art (the banner and the icon on it), its ways to play, its discussion count and
+  // the apps like it too. Not one the player added, which has no page on the site.
+  const { count: countAhead } = useDiscussionsAhead();
+  const known = useRef({ catalog, library, remember, countAhead, os: config.os });
+  known.current = { catalog, library, remember, countAhead, os: config.os };
+  useEffect(() => {
+    let slug: string | undefined;
+    let later = 0;
+    const rest = (e: Event) => {
+      // A game's page too, from a link to it (an app's "Based on", its ways to play).
+      const game = e.target instanceof Element ? e.target.closest("button[data-game]")?.getAttribute("data-game") : null;
+      const at = e.target instanceof Element ? e.target.closest(".entry-card[data-slug], .sidebar-row[data-slug], .featured-slide[data-slug], .port-row[data-slug]")?.getAttribute("data-slug") : null;
+      const key = game ? `game:${game}` : at ?? undefined;
+      if (key === slug) return;
+      slug = key;
+      window.clearTimeout(later);
+      if (game) later = window.setTimeout(() => prefetchGame(client, game), 150);
+      if (!at || game) return;
+      later = window.setTimeout(() => {
+        const { catalog, library, remember, countAhead, os } = known.current;
+        // Browse's cards are all the catalog's; the library's may be the player's own.
+        const item = library.find((i) => i.slug === at);
+        if (item && isOwn(item.id)) return;
+        prefetchApp(client, at);
+        prefetchHistory(client, at);
+        const listed = (item && catalog[item.id]) || keptEntry(at);
+        if (!listed) return;
+        // As the page shows it: with the player's own name and artwork.
+        const entry = withOverrides(listed, item?.overrides);
+        const hero = entry.libraryArt?.hero || entry.libraryArt?.header;
+        if (hero) warmImage(launcherHero(hero)[0]);
+        const icon = entry.artwork ?? entry.libraryArt?.logo;
+        if (icon) warmImage({ src: icon });
+        prefetchWaysToPlay({ client, remember }, entry);
+        prefetchMoreLikeThis(client, entry, os);
+        countAhead(entry.id);
+      }, 150);
+    };
+    document.addEventListener("pointerover", rest);
+    document.addEventListener("focusin", rest);
+    return () => {
+      window.clearTimeout(later);
+      document.removeEventListener("pointerover", rest);
+      document.removeEventListener("focusin", rest);
+    };
+  }, [client]);
+  // The cards of the screen that shows come in (motion.ts): the top page's, or Library's or Browse's under it.
+  const main = useRef<HTMLElement>(null);
+  const tabLayer = useRef<HTMLDivElement>(null);
+  useEnterOnChange(() => (top ? main.current?.querySelector(":scope > .page-layer:not([hidden])") : tabLayer.current), top ? viewKey(top) : `tab:${tab}`);
+  // Its focus there as it's first drawn, the controller's hints with it, when what had the focus went with the screen
+  // before (spatial.ts).
+  useLayoutEffect(focusShownPage, [top ? viewKey(top) : `tab:${tab}`]); // eslint-disable-line react-hooks/exhaustive-deps
   // Usage data: the screen shown, a catalog app's or game's by its slug (never one the player added).
   const screen = !top ? tab : top.kind === "app" ? `app:${isOwn(top.entry.id) ? "" : top.entry.slug}` : top.kind === "game" ? `game:${top.game.slug}` : top.kind;
   useEffect(() => {
@@ -211,7 +328,7 @@ export function App() {
   useEffect(() => void (signingIn && trackScreen({ screen: "sign_in" })), [signingIn]);
   const query = search.trim();
   const searched = shorten(query);
-  const listName = tab === "library" ? t`Library` : query ? t`Back to results for “${searched}”` : t({ message: "Browse", comment: "The tab with the catalog of apps" });
+  const listName = tab === "library" ? t`Library` : query ? t`Back to results for “${searched}”` : t({ message: "Discover", comment: "The tab with the catalog of apps" });
   /** What Back on the page at `i` returns to. */
   const backFrom = (i: number) => {
     const below = stack[i - 1];
@@ -225,16 +342,38 @@ export function App() {
             ? t`Downloads`
             : below.kind === "community"
               ? t`Community`
-              : below.kind === "discussion"
-                ? t`Back`
-                : t`Settings`;
+              : t`Settings`;
   };
   // The Sidebar layout's foot says how downloads are going, in place of the strip.
   const { view: libraryView, set: setLibraryView } = useLibraryView();
   const sidebar = libraryView.layout === "sidebar";
   const sidebarFits = useSidebarFits();
   const strip = !(tab === "library" && libraryView.layout === "sidebar" && sidebarFits);
-  const action = (entry: Entry) => <Action entry={entry} />;
+  const action = useCallback((entry: Entry) => <Action entry={entry} />, []);
+  // Library and Browse, made again only when what's passed to them changes: not each time the window draws (a page
+  // opened over them, the tab switched), which made every card of theirs again (kept-screen.tsx).
+  const switchTabNow = useRef(switchTab);
+  useLayoutEffect(() => void (switchTabNow.current = switchTab));
+  const toBrowse = useCallback(() => switchTabNow.current("browse"), []);
+  const addApp = useCallback(() => setAdding(true), []);
+  const signIn = useCallback(() => setSigningIn(true), []);
+  const sidebarDownloads = useMemo(() => <SidebarDownloads onOpen={openDownloads} />, [openDownloads]);
+  const libraryPage = useCallback(
+    (entry: Entry) => (
+      <ErrorBoundary fallback={(error) => <PageProblem error={error} />}>
+        <AppPage entry={entry} onOpenGame={openGame} onOpenApp={openApp} onSignIn={signIn} />
+      </ErrorBoundary>
+    ),
+    [openGame, openApp, signIn],
+  );
+  const libraryScreen = useMemo(
+    () => <LibraryPage onOpen={openApp} onBrowse={toBrowse} onAdd={addApp} onSignIn={signIn} downloads={sidebarDownloads} action={action} page={libraryPage} />,
+    [openApp, toBrowse, addApp, signIn, sidebarDownloads, action, libraryPage],
+  );
+  const browseScreen = useMemo(
+    () => <BrowsePage onOpen={openApp} onOpenGame={openGame} search={search} onSearch={setSearch} kept={browseKept} onKeep={setBrowseKept} />,
+    [openApp, openGame, search, browseKept],
+  );
   const downloadAction = (entry: Entry) => <Action entry={entry} reasonElsewhere />;
   // Without the system's title bar, the top bar's empty space moves the window.
   const { buttons, maximized } = useWindowButtons();
@@ -247,7 +386,7 @@ export function App() {
       <header ref={topBar} className={buttons === "none" ? "topbar" : "topbar with-window-controls"} onMouseDown={buttons === "window" ? (e) => moveWindow(e, movesByPage(config.x11, maximized)) : undefined}>
         {/* As on the website; it goes to the library. For a mouse: the Library tab beside it does the same for the d-pad and Tab. */}
         <button className="brand" tabIndex={-1} aria-label={t`Quiver Launcher: go to your library`} onClick={() => switchTab("library")}>
-          <img src="/quiver-icon-96.png" alt="" width="34" height="34" />
+          <img src="/quiver-icon-96.png" alt="" width="40" height="40" />
           <span>
             Quiver<span className="brand-label">LAUNCHER</span>
           </span>
@@ -259,7 +398,8 @@ export function App() {
             <Library size={16} aria-hidden="true" /> <Trans>Library</Trans> <span className="count">{library.length}</span>
           </button>
           <button className={tab === "browse" ? "active" : ""} aria-current={tab === "browse" && !top ? "page" : undefined} onClick={() => switchTab("browse")}>
-            <Compass size={16} aria-hidden="true" /> <Trans comment="The tab with the catalog of apps">Browse</Trans>
+            <Compass size={16} aria-hidden="true" /> <Trans comment="The tab with the catalog of apps">Discover</Trans>
+            {catalogTotal !== undefined && <span className="count">{catalogTotal}</span>}
           </button>
           {tv && <TabPrompt step="nextTab" />}
         </nav>
@@ -296,10 +436,11 @@ export function App() {
         </button>
         <WindowControls buttons={buttons} maximized={maximized} />
       </header>
-      <main className={top ? "app-main" : ""}>
+      <main ref={main} className={top ? "app-main" : ""}>
         {/*
           Every page in the stack stays mounted, hidden under the top one, so
-          Back finds it as it was left. One that fails shows why and a way back;
+          Back finds it as it was left, with the launcher as it was until then
+          (KeptLauncher). One that fails shows why and a way back;
           the boundary around them all catches a page failing as it closes, and
           OK brings back the pages still open.
         */}
@@ -321,26 +462,28 @@ export function App() {
         >
           {stack.map((view, i) => (
             <div key={viewKey(view)} className="page-layer" hidden={i !== stack.length - 1}>
-              <ErrorBoundary fallback={(error) => <PageProblem error={error} back={backFrom(i)} onBack={goBack} />}>
-                {view.kind === "app" ? (
-                  <AppPage entry={view.entry} at={view.at} tv={tv} back={backFrom(i)} onClose={goBack} onOpenGame={openGame} onOpenApp={openApp} onSignIn={() => setSigningIn(true)} />
-                ) : view.kind === "downloads" ? (
-                  <DownloadsPage back={backFrom(i)} onBack={goBack} onOpen={openApp} action={downloadAction} />
-                ) : view.kind === "settings" ? (
-                  <SettingsPage back={backFrom(i)} onBack={goBack} onRunSetup={() => setSettingUp(true)} onOpen={openApp} start={view.section} />
-                ) : view.kind === "community" ? (
-                  <CommunityPage back={backFrom(i)} onBack={goBack} />
-                ) : view.kind === "discussion" ? (
-                  <DiscussionPage id={view.id} back={backFrom(i)} onBack={goBack} />
-                ) : (
-                  <GamePage game={view.game} back={backFrom(i)} onBack={goBack} onOpenApp={openApp} action={action} />
-                )}
-              </ErrorBoundary>
+              <KeptLauncher shown={i === stack.length - 1}>
+                <ErrorBoundary fallback={(error) => <PageProblem error={error} back={backFrom(i)} onBack={goBack} />}>
+                  {view.kind === "app" ? (
+                    <AppPage entry={view.entry} at={view.at} tv={tv} back={backFrom(i)} onClose={goBack} onOpenGame={openGame} onOpenApp={openApp} onSignIn={() => setSigningIn(true)} />
+                  ) : view.kind === "downloads" ? (
+                    <DownloadsPage back={backFrom(i)} onBack={goBack} onOpen={openApp} action={downloadAction} />
+                  ) : view.kind === "settings" ? (
+                    <SettingsPage back={backFrom(i)} onBack={goBack} onRunSetup={() => setSettingUp(true)} onOpen={openApp} start={view.section} anchor={view.anchor} />
+                  ) : view.kind === "community" ? (
+                    <CommunityPage asked={view} back={backFrom(i)} onBack={goBack} />
+                  ) : (
+                    <GamePage game={view.game} back={backFrom(i)} onBack={goBack} onOpenApp={openApp} action={action} />
+                  )}
+                </ErrorBoundary>
+              </KeptLauncher>
             </div>
           ))}
         </ErrorBoundary>
         {/* Kept mounted under the pages too, so going back keeps the search, filters and scroll. */}
-        <div hidden={Boolean(top)}>
+        <div ref={tabLayer} hidden={Boolean(top)}>
+          {/* The screen's name for screen readers and heading lists; the top bar's tab shows it to everyone else. */}
+          <h1 className="sr-only">{tab === "library" ? <Trans>Library</Trans> : <Trans comment="The tab with the catalog of apps">Discover</Trans>}</h1>
           {/* A download under way always shows how it's going, over whichever banner has its turn. */}
           {strip && <DownloadsStrip onOpen={openDownloads} active offerUpdates={tab === "library" && !tv} />}
           {/*
@@ -353,14 +496,8 @@ export function App() {
             <UpdateBanner />
             {/* The updates waiting: the library's to offer, not Browse's; in TV mode, the Downloads button's count says so. */}
             {strip && tab === "library" && !tv && <DownloadsStrip onOpen={openDownloads} active={false} />}
-            {/* Finishing an import shows the library, under whatever page is open. */}
-            <OldLibrary
-              onDone={() => {
-                setTab("library");
-                // Back from the page shows the library from its top, not where Browse was scrolled.
-                covered.current[0] = { y: 0, focus: null };
-              }}
-            />
+            {/* Bringing over Quiver Launcher 3: Settings has what comes and the choices it takes. */}
+            <OldLibrary onOpen={() => open({ kind: "settings", section: "library", anchor: "v3" })} />
             {/* Once, for a player set up before Game copies: where their ROMs and disc images are. */}
             <GameCopiesNotice onOpen={() => open({ kind: "settings", section: "copies" })} />
             {/* Once, for a player set up before there was a choice: how apps update. */}
@@ -368,23 +505,11 @@ export function App() {
             {/* Across the window under the top bar in the Sidebar layout, edge to edge. */}
             <AnnouncementBanner edge={!strip} onOpen={() => setAnnouncementsOpen(true)} onOpenApp={openApp} />
           </div>
-          {tab === "library" ? (
-            <LibraryPage
-              onOpen={openApp}
-              onBrowse={() => switchTab("browse")}
-              onAdd={() => setAdding(true)}
-              onSignIn={() => setSigningIn(true)}
-              downloads={<SidebarDownloads onOpen={openDownloads} />}
-              action={action}
-              page={(entry) => (
-                <ErrorBoundary fallback={(error) => <PageProblem error={error} />}>
-                  <AppPage entry={entry} onOpenGame={openGame} onOpenApp={openApp} onSignIn={() => setSigningIn(true)} />
-                </ErrorBoundary>
-              )}
-            />
-          ) : (
-            <BrowsePage onOpen={openApp} onOpenGame={openGame} search={search} onSearch={setSearch} kept={browseKept} onKeep={setBrowseKept} />
-          )}
+          {/* Under a page, as the pages under the top one are (above). */}
+          <KeptLauncher shown={!top}>
+            <KeptScreen shown={tab === "library"}>{libraryScreen}</KeptScreen>
+            {(browseShown || tab === "browse") && <KeptScreen shown={tab === "browse"}>{browseScreen}</KeptScreen>}
+          </KeptLauncher>
         </div>
       </main>
       <BackToTop />
@@ -403,14 +528,17 @@ export function App() {
       {adding && <AddApp onClose={() => setAdding(false)} onOpen={openApp} />}
       <ChooseFile />
       <UnverifiedPrompt />
+      <SetupPrompt />
       <UninstallPrompt />
       <RenameFolderPrompt />
+      <GameFailedPrompt />
       <RenamePrompt />
       <PlaceAppPrompt />
       <AddFilesPrompt />
       <ChangeVersion />
       <ProgramPrompt />
       <SavesConflictPrompt />
+      <PortPreparePrompt />
       <SavesPlacesPrompt />
       <SavesFullPrompt onFreeUp={() => open({ kind: "settings", section: "cloud" })} />
       <OwnCopyPrompt />
@@ -505,6 +633,8 @@ function BrowsePage({
   const only = hiddenView === "only";
   // Only hidden apps: asked for by themselves, as the catalog's pages could have them anywhere in it, and empty for pages of them.
   const [hiddenApps, setHiddenApps] = useState<Entry[] | null>(null);
+  // Refresh's presses, which ask for them again.
+  const [reloads, setReloads] = useState(0);
   useEffect(() => {
     if (!only) return setHiddenApps(null);
     let live = true;
@@ -517,7 +647,7 @@ function BrowsePage({
       setHiddenApps(found);
     });
     return () => void (live = false);
-  }, [only, client]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [only, client, reloads]); // eslint-disable-line react-hooks/exhaustive-deps
   // The last one shown again: back to the rest, rather than a view of nothing.
   useEffect(() => {
     if (!hidden.size) setHiddenView("hide");
@@ -525,7 +655,6 @@ function BrowsePage({
   const libraryNow = useRef(library);
   libraryNow.current = library;
   // The apps left out: those in the library when their page came. One added since stays, with its badge.
-  const [owned, setOwned] = useState<Set<string>>(new Set());
   // The site's catalog filters: the ones saved on the account ("Save as my
   // default" on the website), but the platform starts at what this computer
   // runs ("here"), since only those apps can be installed here.
@@ -538,6 +667,11 @@ function BrowsePage({
     setup: d?.setup === "easy" ? "easy" : undefined,
   });
   const [filters, setFilters] = useState(() => kept?.filters ?? fromSaved(saved));
+  // The grid as Browse last showed it for this search and these filters, a moment ago (browse-memory.ts): shown at
+  // once, where it was, rather than asked for again.
+  const gridKey = (f: BrowseFilters, search: string) => JSON.stringify([config.os, search, f]);
+  const [remembered] = useState(() => keptGrid(gridKey(filters, search)));
+  const [owned, setOwned] = useState<Set<string>>(() => new Set(remembered?.owned));
   // The account can load after Browse opens: its saved filters apply until the player picks their own.
   const picked = useRef(Boolean(kept));
   useEffect(() => {
@@ -547,9 +681,11 @@ function BrowsePage({
     picked.current = true;
     setFilters(next);
   };
-  const [pages, setPages] = useState<Page<Entry>[]>([]);
+  const [pages, setPages] = useState<Page<Entry>[]>(() => remembered?.pages ?? []);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!remembered);
+  // Refresh's own first page on its way: its icon turns meanwhile.
+  const [refreshing, setRefreshing] = useState(false);
   const [games, setGames] = useState<GameMatch[]>([]);
   // The search whose games are in.
   const [gamesFor, setGamesFor] = useState<string | null>(null);
@@ -562,13 +698,15 @@ function BrowsePage({
   // Windows' run there), narrowed to what runs here once they come (`runs`).
   const askedOs = filters.platforms?.map((p) => (p === "here" ? catalogOs(config.os) : p));
   const platforms = askedOs?.some((p) => !p) ? undefined : [...new Set(askedOs as Os[])];
-  function load(cursor?: string | null) {
+  /** The catalog's first page, or the one after `cursor`; `fresh` (Refresh) asks the site again rather than the webview's cache. */
+  function load(cursor?: string | null, fresh = false) {
     const request = ++latest.current;
     setLoading(true);
+    setRefreshing(fresh);
     setError(null);
     client
       // A search orders by relevance.
-      .apps({ ...filters, platforms, search: query, sort: searching ? undefined : filters.sort, cursor })
+      .apps({ ...filters, platforms, search: query, sort: searching ? undefined : filters.sort, cursor, fresh })
       .then((page) => {
         if (request !== latest.current) return;
         remember(page.items);
@@ -580,26 +718,40 @@ function BrowsePage({
           setOwned((o) => new Set([...(cursor ? o : []), ...left]));
           setPages((p) => (cursor ? [...p, page] : [page]));
           setLoading(false);
+          setRefreshing(false);
         });
       })
       .catch(() => {
         if (request !== latest.current) return;
         setError(t`Couldn't reach quiverlauncher.com. Check your connection and try again.`);
         setLoading(false);
+        setRefreshing(false);
       });
   }
+  // Asked for once for each search and set of filters (and again for another client: signed in or out), not as
+  // Browse opens with the grid it remembered for them; Refresh asks again by itself.
+  const asked = useRef<{ key: string; client: typeof client } | null>(remembered ? { key: gridKey(filters, search), client } : null);
   useEffect(() => {
+    const key = gridKey(filters, query);
+    if (asked.current?.key === key && asked.current.client === client) return;
+    asked.current = { key, client };
     load();
   }, [query, JSON.stringify(filters), client]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Kept for the next time Browse opens, once a page is in.
+  useEffect(() => {
+    if (!loading && !error && pages.length) keepGrid(gridKey(filters, query), pages, owned);
+  }, [pages, owned, loading, error]); // eslint-disable-line react-hooks/exhaustive-deps
   // As on the website: games whose titles match the search, above the apps, whatever the filters.
   useEffect(() => {
     // As on the website, the last search's games go as soon as the search changes.
     setGames([]);
     setGamesFor(null);
     if (query.trim().length < 2) return setGamesFor(query);
+    const kept = keptGames(query);
+    if (kept) return void (setGames(kept), setGamesFor(query));
     let live = true;
     client.matchingGames(query).then(
-      (found) => live && (setGames(found), setGamesFor(query)),
+      (found) => live && (keepGames(query, found), setGames(found), setGamesFor(query)),
       () => live && (setGames([]), setGamesFor(query)),
     );
     return () => {
@@ -691,9 +843,12 @@ function BrowsePage({
   const mine = showOwned && hiddenView !== "only" ? entries.filter((e) => inLibrary.has(e.id)).length : 0;
   const last = only ? undefined : pages.at(-1);
   const waiting = only ? !hiddenApps && !error : loading;
+  // The same search, filters and order asked for again: apps added or updated since show without retyping the search.
+  const refresh = () => (only ? (setHiddenApps(null), setReloads((n) => n + 1)) : load(null, true));
   const typed = search.trim();
   return (
-    <>
+    // Its cards selected several at once, to add, install, put on a playlist or hide together (browse-ticking.tsx).
+    <BrowseTickArea shown={entries.map((e) => e.id)}>
       {/* The search in the row's middle, as large as the library's; sort, Filters and Submit an app at its end. */}
       <div className="browse-head">
       <div className="browse-bar">
@@ -723,6 +878,15 @@ function BrowsePage({
             {filterCount > 0 && <span className="tool-count">{filterCount}</span>}
           </button>
           {/* How Browse's cards look, as the library's View menu sets its own; Settings has the same. */}
+          <button
+            className="tool icon-only refresh"
+            aria-label={t`Refresh`}
+            title={t`Refresh`}
+            aria-busy={only ? waiting : refreshing}
+            onClick={refresh}
+          >
+            <RefreshCw size={16} className={(only ? waiting : refreshing) ? "spinning" : undefined} aria-hidden="true" />
+          </button>
           <Popover label={t`View options`} icon={<LayoutGrid size={17} />} role="group" className="tool icon-only" panel="view-panel" align="end">
             {() => <BrowseCardOptions />}
           </Popover>
@@ -882,7 +1046,7 @@ function BrowsePage({
           )}
           <div className={looks.grid}>
             {entries.map((entry) => (
-              <EntryCard
+              <TickableCard
                 key={entry.id}
                 entry={withShownTags(entry)}
                 {...looks.card(entry)}
@@ -934,7 +1098,7 @@ function BrowsePage({
           )}
         </>
       )}
-    </>
+    </BrowseTickArea>
   );
 }
 
@@ -975,8 +1139,8 @@ function BrowseAction({ entry, onOpen }: { entry: Entry; onOpen: (e: Entry, at?:
 /** The one button a card needs: Add, Install, progress, Play or Update. `apart`: the page says why a release was withdrawn itself. */
 /** `reasonElsewhere`: a failure's reason is shown beside it (the Downloads page's row), so only its buttons here. */
 function Action({ entry, apart, reasonElsewhere }: { entry: Entry; apart?: boolean; reasonElsewhere?: boolean }) {
-  const { config, library, installs, jobs, catalog, get, play, dismiss, setUpdates, cancel, locateInstall, setLaunch, setNotice, addToLibrary, appMoves } = useLauncher();
-  const job = jobs[entry.id];
+  const { config, library, installs, catalog, get, play, dismiss, setUpdates, cancel, locateInstall, setLaunch, setNotice, addToLibrary, appMoves } = useLauncher();
+  const job = useJob(entry.id);
   const install = installs[entry.id];
   // Its verified release was withdrawn too: Choose a version, in place of installing it.
   const [versions, setVersions] = useState(false);
@@ -1067,9 +1231,9 @@ function Action({ entry, apart, reasonElsewhere }: { entry: Entry; apart?: boole
     const percent = job.total ? Math.round((job.received / job.total) * 100) : null;
     const name = entry.projectName;
     const bar = (
-      <div className="progress" aria-label={job.phase === "installing" ? t`Installing` : t`Downloading`}>
-        <div className="bar" style={{ width: `${job.phase === "installing" ? 100 : (percent ?? 5)}%` }} />
-        <span>{job.setup ? (config.os === "android" ? t`Installing: confirm it when Android asks` : t`Installing: finish its setup window`) : job.phase === "installing" ? t`Installing…` : percent === null ? t`Downloading…` : t`Downloading ${percent}%`}</span>
+      <div className="progress" aria-label={job.phase === "installing" ? t`Installing` : job.phase === "waiting" ? t`Waiting to download` : t`Downloading`}>
+        <div className="bar" style={{ width: `${job.phase === "installing" ? 100 : job.phase === "waiting" ? 0 : (percent ?? 5)}%` }} />
+        <span>{job.setup ? (config.os === "android" ? t`Installing: confirm it when Android asks` : t`Installing: finish its setup window`) : job.phase === "installing" ? t`Installing…` : job.phase === "waiting" ? t`Waiting…` : percent === null ? t`Downloading…` : t`Downloading ${percent}%`}</span>
       </div>
     );
     // Once its files are going in, an install finishes: stopping then could leave the app half there.
@@ -1211,7 +1375,7 @@ function Action({ entry, apart, reasonElsewhere }: { entry: Entry; apart?: boole
  * library's sidebar it has no way back, and shows the player's own play.
  */
 /** Each tab of an app's page's icon: outlined and grey, filled in the accent while it's open (app.css). */
-const TAB_ICONS = { overview: Info, media: CirclePlay, releases: CircleArrowDown, feedback: Smile, discussions: MessagesSquare, computer: SlidersHorizontal, saves: Save };
+const TAB_ICONS = { overview: Info, media: CirclePlay, releases: CircleArrowDown, feedback: Smile, discussions: MessagesSquare, computer: SlidersHorizontal, saves: Save, settings: Settings2 };
 /** A tab of an app's page: which, its name, and a count beside it. */
 type PageTab = readonly [keyof typeof TAB_ICONS, string, string | undefined];
 
@@ -1241,7 +1405,7 @@ function AppPage({
   onOpenApp: (entry: Entry, at?: PageAt) => void;
   onSignIn: () => void;
 }) {
-  const { config, library, installs, jobs, catalog, remove, confirmUninstall, askRename, askName, managing, askManage, consoleNames, setUpdates, declineUpdate, get, switched, switchToCatalog, locateInstall, askPlace, appMoves, settings } = useLauncher();
+  const { client, config, library, installs, jobs, catalog, remove, confirmUninstall, askRename, askName, managing, askManage, consoleNames, setUpdates, declineUpdate, haveUpdate, get, switched, switchToCatalog, locateInstall, askPlace, appMoves, settings, withShownTags } = useLauncher();
   // An app the player added and switched to the catalog's shows the catalog's.
   const id = switched[opened.id] ?? opened.id;
   const item = library.find((i) => i.id === id);
@@ -1256,7 +1420,7 @@ function AppPage({
   const releases = useReleases(entry, site);
   const { own, refresh } = useOwnFeedback(entry, site);
   const { user } = useAccount();
-  const [tab, setTab] = useState<"overview" | "media" | "releases" | "feedback" | "discussions" | "computer" | "saves">(
+  const [tab, setTab] = useState<"overview" | "media" | "releases" | "feedback" | "discussions" | "computer" | "saves" | "settings">(
     at && "releases" in at ? "releases" : at && "feedback" in at ? "feedback" : at && "discussions" in at ? "discussions" : "overview",
   );
   // Another tab: its content keeps the last one's height until it has come (nothing loading in it, and no longer
@@ -1299,12 +1463,25 @@ function AppPage({
   }, [managing]); // eslint-disable-line react-hooks/exhaustive-deps
   const readmeAsked = !!at && "readme" in at;
   const [readme, setReadme] = useState(readmeAsked);
+  // The app whose README came (or turned out to have none), so More like this, under it, can show.
+  const [readmeIn, setReadmeIn] = useState<string>();
+  // Wide enough, a catalog app's tabs have its facts and how it runs in a column beside them.
+  const page = useRef<HTMLElement>(null);
+  const wide = useWiderThan(page, RAIL_FROM);
+  const rail = site && !tv && wide;
+  // A discussion opened from its Discussions tab, in place of its list there.
+  const thread = useThread();
   // Every release, asked for once the player opens the Releases tab or points
   // at it: most visits never do, and an app's history is one of the site's
   // biggest reads.
   const [historyFor, setHistoryFor] = useState<string | null>(null);
   if (tab === "releases" && historyFor !== entry.slug) setHistoryFor(entry.slug);
   const wantHistory = () => setHistoryFor(entry.slug);
+  // A tab's first answers asked for as the pointer or the focus comes to it, so it opens whole.
+  const discussionsAhead = useDiscussionsAhead();
+  const tabAhead: Partial<Record<string, () => void>> = site
+    ? { releases: wantHistory, feedback: () => prefetchReviews(client, entry.slug), discussions: () => discussionsAhead.board(entry.id) }
+    : {};
   const history = useReleaseHistory(entry, site && historyFor === entry.slug);
   // Sharing feedback asked for here; signing in comes first when needed.
   const [intent, setIntent] = useState<Intent | null>(null);
@@ -1321,9 +1498,12 @@ function AppPage({
   const overviewTab: PageTab = ["overview", t({ message: "Overview", comment: "Tab of an app's page" }), undefined];
   const computerTab: PageTab = ["computer", t({ message: "Manage", comment: "Tab of an app's page: its shortcuts, setup and place in the library" }), undefined];
   const savesTab: PageTab[] = install && savesOn(config.os) ? [["saves", t({ message: "Saves", comment: "Tab of an installed app's page: its save backups" }), undefined]] : [];
+  // The game's own settings, where its setup file lists some (port-settings.tsx).
+  const portSettings = usePortSettings(entry, install);
+  const settingsTab: PageTab[] = portSettings.view ? [["settings", t({ message: "Settings", comment: "Tab of an app's page: the game's own settings, from its setup file" }), undefined]] : [];
   // One the player added has no site page, so only its README and what this computer has of it, each a tab as a
   // catalog app's are; a local app has no README, so no tabs.
-  const ownTabs: PageTab[] = [...(isLocal(entry.id) ? [] : [overviewTab]), ...(item || install ? [computerTab] : []), ...savesTab];
+  const ownTabs: PageTab[] = [...(isLocal(entry.id) ? [] : [overviewTab]), ...(item || install ? [computerTab] : []), ...settingsTab, ...savesTab];
   const siteTabs: PageTab[] = [
     overviewTab,
     ...(media.length ? [["media", t({ message: "Media", comment: "Tab of an app's page, with its videos" }), String(media.length)] as const] : []),
@@ -1331,6 +1511,7 @@ function AppPage({
     ["feedback", t`Player feedback`, String(said)],
     ["discussions", t({ message: "Discussions", comment: "Tab on an app's page: players' threads about it" }), threads === undefined ? undefined : threads >= 100 ? "100+" : String(threads)],
     ...(item || install ? [computerTab] : []),
+    ...settingsTab,
     ...savesTab,
   ];
   const tabs = site ? siteTabs : ownTabs.length > 1 ? ownTabs : [];
@@ -1339,6 +1520,19 @@ function AppPage({
   // The installed release was withdrawn: why, over the way off it.
   const pulled = install && catalog[entry.id]?.withdrawn?.find((w) => w.version === install.version);
   const eyebrow = [...new Set((entry.consoles ?? []).map((c) => consoleNames[c] ?? c.toUpperCase()))].join(", ");
+  // Its tags that say something the header doesn't already, quietly after what it's based on: not a console (the
+  // eyebrow names those), not what kind of project it is (the eyebrow again), not a port's features (App details lists
+  // them), none the player hid, each once.
+  const named = new Set([...(entry.consoles ?? []).map((c) => (consoleNames[c] ?? c).toLowerCase()), ...KIND_TAGS]);
+  const heroTags = withShownTags(entry).tags.flatMap((tag) => {
+    if (Object.hasOwn(consoleNames, tag) || named.has(tag.toLowerCase()) || (entry.projectType === "port" && isFeatureTag(tag))) return [];
+    const label = tagLabel(tag);
+    if (named.has(label.toLowerCase())) return [];
+    named.add(label.toLowerCase());
+    return [label];
+  });
+  // With the version it's based on, as one: "Arcade version · Street Fighter", wrapping as a whole.
+  const notes = [entry.basedOn ? gameVersionLabel(entry.basedOn, consoleNames) : "", ...heroTags].filter(Boolean).join(" · ");
   // Put in the sentences below by name.
   const verifiedVersion = versionLabel(entry.verified?.version);
   // The release this computer could update to, which may not be the verified one: that may be for another system.
@@ -1356,23 +1550,21 @@ function AppPage({
   // What this computer has of the app, and its setup: a tab of its own, or the page itself for a local app.
   const computer = (item || install) && (
     <section className="app-panel computer-panel" aria-label={t({ message: "Manage", comment: "Tab of an app's page: its shortcuts, setup and place in the library" })}>
-      {/* A tab says it already. */}
-      {!tabs.length && (
-        <h3>
-          <Trans comment="Tab of an app's page: its shortcuts, setup and place in the library">Manage</Trans>
-        </h3>
-      )}
+      {/* A tab shows it already, so then it's for screen readers and heading lists only. */}
+      <h2 className={tabs.length ? "sr-only" : undefined}>
+        <Trans comment="Tab of an app's page: its shortcuts, setup and place in the library">Manage</Trans>
+      </h2>
       {/* A group with nothing in it for this app (no shortcuts on macOS, say) doesn't show. */}
       <div className="panel-group">
-        <h4>
+        <h3>
           <Trans>Shortcuts</Trans>
-        </h4>
+        </h3>
         <Shortcuts entry={entry} />
       </div>
       <div className="panel-group">
-        <h4>
+        <h3>
           <Trans comment="Heading over an app's mods, launch options, versions and updates">Setup</Trans>
-        </h4>
+        </h3>
         <ModsButton entry={entry} />
         {install && foldersOn(config.os) && <LaunchOptionsButton id={entry.id} />}
         {filesAddable(install) && foldersOn(config.os) && !(job && !("error" in job)) && <AddFilesButton entry={entry} />}
@@ -1409,13 +1601,15 @@ function AppPage({
         )}
         {item && <UpdatesChoice id={item.id} />}
         {item && <PrereleasesChoice id={item.id} />}
+        {item && <FormatChoice id={item.id} />}
         <CacheChoice entry={entry} />
+        {item && !isLocal(item.id) && <ReleaseFiles entry={entry} source={source} />}
       </div>
       {item && (
         <div className="panel-group">
-          <h4>
+          <h3>
             <Trans>Library</Trans>
-          </h4>
+          </h3>
           <Customize id={item.id} />
           {isOwn(item.id) && <ChangeGame id={item.id} />}
           {isLocal(item.id) && <LinkToCatalog id={item.id} />}
@@ -1432,7 +1626,7 @@ function AppPage({
             }}
           >
             <Trash2 size={16} aria-hidden="true" />
-            {install && !install.local ? t`Uninstall and remove` : t`Remove from library`}
+            {install && !install.local ? t`Remove from library…` : t`Remove from library`}
           </button>
           {install?.local && (
             <p className="muted small">
@@ -1443,10 +1637,47 @@ function AppPage({
       )}
     </section>
   );
+  const panel = (
+    <>
+      {tab === "overview" && (
+        <>
+          {/* Short, general facts first, over the README, which can run long: beside it, with the column. */}
+          {site && !rail && <ProjectDetails entry={entry} detail={detail} source={source} />}
+          {/* Under its facts, as on the website: something there wrong or missing, for maintainers to fix. */}
+          {site && !rail && <CorrectionStatusPanel entry={entry} />}
+          {/* In TV mode, long and full of links: there when asked for. */}
+          {tv && !readme ? (
+            <button type="button" className="panel-action opens tv-readme" onClick={() => setReadme(true)}>
+              <BookOpen size={18} aria-hidden="true" /> <Trans>Read the README</Trans>
+            </button>
+          ) : (
+            <Readme entry={entry} source={source} asked={readmeAsked} tall={rail} onArrived={() => setReadmeIn(entry.slug)} />
+          )}
+        </>
+      )}
+      {tab === "media" && <MediaTab videos={media} slug={entry.slug} />}
+      {tab === "releases" && <ReleasesTab entry={entry} detail={detail} history={history} checking={checking} openVersion={at && "releases" in at ? at.releases : undefined} />}
+      {(tabs.length ? tab === "computer" : true) && computer}
+      {tab === "settings" && settingsTab.length > 0 && <PortSettingsTab entry={entry} state={portSettings} />}
+      {tab === "saves" && savesTab.length > 0 && <SavesTab entry={entry} />}
+      {tab === "discussions" && <DiscussionsTab entryId={entry.id} thread={thread} detailsBeside={rail} />}
+      {tab === "feedback" && (
+        <FeedbackTab
+          entry={entry}
+          releases={releases.items}
+          own={own}
+          onSaved={refresh}
+          intent={intent}
+          onIntentDone={() => setIntent(null)}
+          onShare={share}
+        />
+      )}
+    </>
+  );
   return (
-    <section className="app-page" data-tv={tv || undefined} aria-label={entry.projectName}>
+    <section ref={page} className="app-page" data-tv={tv || undefined} aria-label={entry.projectName}>
       <div className={`app-backdrop${hero ? " has-art" : ""}`}>
-        {hero && <SourcedImage key={hero} className="backdrop-art" sources={heroSources(hero)} alt="" priority onFail={() => {}} />}
+        {hero && <SourcedImage key={hero} className="backdrop-art" sources={launcherHero(hero)} alt="" priority onFail={() => {}} />}
         <div className="backdrop-inner">
           {onClose && !tv && (
             <button className="back-link" onClick={onClose}>
@@ -1478,6 +1709,8 @@ function AppPage({
                   </button>
                 )}
               </div>
+              {/* What it is under its name, then the games it's based on, in the website's order. */}
+              {entry.description && <p className="app-tagline">{entry.description}</p>}
               {entry.games.length > 0 && (
                 <div className="based-on">
                   <span className="based-on-label">
@@ -1489,12 +1722,16 @@ function AppPage({
                       {g.title}
                     </button>
                   ))}
-                  {entry.basedOn && <span className="based-on-version">{gameVersionLabel(entry.basedOn, consoleNames)}</span>}
+                  {notes && <span className="based-on-version">{notes}</span>}
                   {/* The other apps that play its game, best first: which is best is easy to miss on the game's page alone. */}
                   {site && <WaysToPlay entry={entry} onOpenApp={onOpenApp} onOpenGame={onOpenGame} />}
                 </div>
               )}
-              {entry.description && <p className="app-tagline">{entry.description}</p>}
+              {entry.games.length === 0 && heroTags.length > 0 && (
+                <div className="based-on">
+                  <span className="based-on-version">{heroTags.join(" · ")}</span>
+                </div>
+              )}
             </div>
             {/* The version, apart from the rest at the top right. */}
             {(entry.verified || install) && (
@@ -1517,7 +1754,8 @@ function AppPage({
                 )}
                 {install && !install.local && (
                   <span className="muted">
-                    <Trans>Installed {installedVersion}</Trans>
+                    {/* Not 3.x's 0.0.0, which every release is newer than: the update line asks which it is. */}
+                    {versionKnown(install) ? <Trans>Installed {installedVersion}</Trans> : <Trans>Installed, version unknown</Trans>}
                   </span>
                 )}
                 {install?.unverified &&
@@ -1554,16 +1792,14 @@ function AppPage({
                   <FolderOpen size={17} /> <Trans>Open folder</Trans>
                 </button>
               )}
-              {/* Out of Browse, as its card's menu has it. */}
-              {site && !item && <BrowseHideButton entry={entry} />}
               {/* Its files go; the app stays in the library to get again. Taking it out is under Manage. */}
               {install && !install.local && !(job && !("error" in job)) && !tv && (
                 <button className="danger" onClick={() => confirmUninstall({ entry })}>
                   <Trash2 size={17} /> <Trans>Uninstall</Trans>
                 </button>
               )}
-              {/* Something on the page wrong or missing: to the maintainers. */}
-              {site && <ReportProblem entry={entry} installed={install && !install.local ? install.version : undefined} onSignIn={onSignIn} />}
+              {/* What's seldom wanted, in a menu at the end so the buttons stay few: hiding it from Discover, as its card's menu has it, and telling the maintainers something on the page is wrong or missing. */}
+              {site && <MoreActions entry={entry} discover={!item} installed={install && !install.local ? install.version : undefined} onSignIn={onSignIn} />}
               {install && foldersOn(config.os) && !(job && !("error" in job)) && <OwnCopyChips entry={entry} install={install} />}
             </div>
             {/* When it was added to the library is the sidebar's to say; here, what playing it has come to. */}
@@ -1643,10 +1879,18 @@ function AppPage({
             {update && hasUpdate(known, install) && (
               <p className="release-pinned-line">
                 <span>
-                  <Trans>{updateVersion} is available.</Trans>
+                  {versionKnown(install) ? (
+                    <Trans>{updateVersion} is available.</Trans>
+                  ) : (
+                    <Trans>Quiver Launcher doesn&apos;t know which version this is. {updateVersion} is available.</Trans>
+                  )}
                 </span>
                 <button type="button" className="link-button" onClick={() => declineUpdate(entry.id, update.version)}>
                   <Trans>Skip this update</Trans>
+                </button>
+                {/* A copy unzipped by hand, or an app that updated itself: the player tells Quiver once, nothing downloaded. */}
+                <button type="button" className="link-button" onClick={() => haveUpdate(entry.id, update)}>
+                  <Trans>I have {updateVersion}</Trans>
                 </button>
               </p>
             )}
@@ -1695,6 +1939,7 @@ function AppPage({
       </div>
       <div className="detail-bar">
         {tabs.length > 0 && (
+          <TabScroller open={tab}>
           <div className="detail-tabs" role="tablist" aria-label={t`App sections`}>
             <TabPrompt step="prevTab" />
             {tabs.map(([key, label, count]) => {
@@ -1705,8 +1950,9 @@ function AppPage({
                 type="button"
                 role="tab"
                 aria-selected={tab === key}
-                onClick={() => setTab(key)}
-                {...(key === "releases" ? { onPointerEnter: wantHistory, onFocus: wantHistory } : {})}
+                // The tab it's on, chosen again, goes back to its list from a discussion open in it.
+                onClick={() => (key === "discussions" && tab === key ? thread.close() : setTab(key))}
+                {...(tabAhead[key] ? { onPointerEnter: tabAhead[key], onFocus: tabAhead[key] } : {})}
               >
                 <Icon className="tab-icon" size={19} aria-hidden="true" />
                 {label}
@@ -1716,6 +1962,7 @@ function AppPage({
             })}
             <TabPrompt step="nextTab" />
           </div>
+          </TabScroller>
         )}
         {/* A catalog app's platforms and repository are in its Project details, beside every tab. */}
         {!site && (
@@ -1726,47 +1973,81 @@ function AppPage({
         )}
       </div>
       <div className="app-columns">
-        <div ref={content} className="app-content" role={tabs.length ? "tabpanel" : undefined}>
-          {tab === "overview" && (
+        <div ref={content} className={rail ? "app-content app-split" : "app-content"} role={tabs.length && !rail ? "tabpanel" : undefined}>
+          {rail ? (
             <>
-              {/* Short, general facts first, over the README, which can run long. */}
-              {site && <ProjectDetails entry={entry} detail={detail} source={source} />}
-              {/* Under its facts, as on the website: something there wrong or missing, for maintainers to fix. */}
-              {site && <CorrectionStatusPanel entry={entry} />}
-              {/* In TV mode, long and full of links: there when asked for. */}
-              {tv && !readme ? (
-                <button type="button" className="panel-action opens tv-readme" onClick={() => setReadme(true)}>
-                  <BookOpen size={18} aria-hidden="true" /> <Trans>Read the README</Trans>
-                </button>
-              ) : (
-                <Readme entry={entry} source={source} asked={readmeAsked} />
-              )}
+              <div className="app-split-main" role={tabs.length ? "tabpanel" : undefined}>
+                {panel}
+              </div>
+              {/* Beside every tab: what the app is and how it runs, wherever the player is on its page. */}
+              {/* A discussion open in its tab has its own facts there instead: who started it, when, and following it. */}
+              <Rail label={tab === "discussions" && thread.id ? t`About this discussion` : t`About ${app}`}>
+                {tab === "discussions" && thread.id ? (
+                  <ThreadDetails id={thread.id} />
+                ) : (
+                  <>
+                    {/* Its cover first, as the website's column has it. */}
+                    {entry.libraryArt?.header && (
+                      <div className="panel rail-cover">
+                        <Artwork src={entry.libraryArt.header} sources={cardSources(entry.libraryArt.header, "300px")} name={entry.projectName} />
+                      </div>
+                    )}
+                    <ProjectDetails entry={entry} detail={detail} source={source} />
+                    <CorrectionStatusPanel entry={entry} />
+                    <HowItRuns entry={entry} onOpen={tab === "feedback" ? undefined : () => setTab("feedback")} />
+                  </>
+                )}
+              </Rail>
             </>
-          )}
-          {tab === "media" && <MediaTab videos={media} slug={entry.slug} />}
-          {tab === "releases" && <ReleasesTab entry={entry} detail={detail} history={history} checking={checking} openVersion={at && "releases" in at ? at.releases : undefined} />}
-          {(tabs.length ? tab === "computer" : true) && computer}
-          {tab === "saves" && savesTab.length > 0 && <SavesTab entry={entry} />}
-          {tab === "discussions" && <DiscussionsTab entryId={entry.id} />}
-          {tab === "feedback" && (
-            <FeedbackTab
-              entry={entry}
-              releases={releases.items}
-              own={own}
-              onSaved={refresh}
-              intent={intent}
-              onIntentDone={() => setIntent(null)}
-              onShare={share}
-            />
+          ) : (
+            panel
           )}
         </div>
       </div>
-      {site && <MoreLikeThis entry={entry} onOpen={onOpenApp} action={(e) => <BrowseAction entry={e} onOpen={onOpenApp} />} />}
+      {site && (
+        <MoreLikeThis
+          entry={entry}
+          onOpen={onOpenApp}
+          action={(e) => <BrowseAction entry={e} onOpen={onOpenApp} />}
+          held={tab === "overview" && !(tv && !readme) && readmeIn !== entry.slug}
+        />
+      )}
     </section>
   );
 }
 
+/** How wide an app's page is (not the window: in the library it shares it) before its tabs have a column beside them. */
+const RAIL_FROM = 1180;
+
+/**
+ * The column beside a wide page's tabs. It stays in view as the README scrolls by, when it fits the window
+ * whole: one taller would hide its foot until the page's end.
+ */
+function Rail({ label, children }: { label: string; children: ReactNode }) {
+  const rail = useRef<HTMLElement>(null);
+  const [fits, setFits] = useState(false);
+  useLayoutEffect(() => {
+    const el = rail.current;
+    const view = el?.closest("main");
+    if (!el || !view) return;
+    const measure = () => setFits(el.offsetHeight + 32 <= view.clientHeight);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const sized = new ResizeObserver(measure);
+    sized.observe(el);
+    sized.observe(view);
+    return () => sized.disconnect();
+  }, []);
+  return (
+    <aside ref={rail} className="app-rail" data-fits={fits || undefined} aria-label={label}>
+      {children}
+    </aside>
+  );
+}
+
 // Names put in the language when shown, not here, where the module loads before any is picked.
+/** Tags that only say what kind of project an app is, which its page's eyebrow says already. */
+const KIND_TAGS = ["port", "ports", "pc-port", "native-port", "source-port", "recomp", "recompilation", "static-recompilation", "decomp", "decompilation", "remake", "tool", "emulator", "game"];
 const PROJECT_TYPES: Record<string, MessageDescriptor> = {
   port: msg({ message: "Port", comment: "A kind of project: a game brought to other platforms" }),
   tool: msg({ message: "Tool", comment: "A kind of project" }),
@@ -1818,7 +2099,8 @@ function UpdatesChoice({ id }: { id: string }) {
         <option value="default">{byDefault}</option>
         <option value="ask">{t({ message: "Offer them", comment: "Updates: offer new releases to install" })}</option>
         {auto && <option value="auto">{t`Install automatically`}</option>}
-        <option value="pinned">{t`Always stay on ${installedVersion}`}</option>
+        {/* Staying on a version Quiver doesn't know would be staying on 0.0.0. */}
+        {(versionKnown(install) || install.updates === "pinned") && <option value="pinned">{t`Always stay on ${installedVersion}`}</option>}
       </select>
     </label>
   );
@@ -1849,6 +2131,31 @@ function PrereleasesChoice({ id }: { id: string }) {
   );
 }
 
+/**
+ * The kind of file a Linux app's updates install, when a release has more than one: unpacked from an archive, an
+ * AppImage, or a Flatpak bundle. It was asked, or taken as Settings prefers, when the app was installed.
+ */
+function FormatChoice({ id }: { id: string }) {
+  const { installs, config, setFormat } = useLauncher();
+  const install = installs[id];
+  if (config.os !== "linux" || !install || install.local || install.wine || install.installer || install.setup) return null;
+  return (
+    <label className="panel-field">
+      <span className="field-label">
+        <Trans comment="The kind of file a Linux app installs from: an archive, an AppImage or a Flatpak bundle">Download format</Trans>
+      </span>
+      <select value={installedFormat(install)} onChange={(e) => setFormat(id, e.target.value as LinuxFormat)}>
+        <option value="archive">{t({ message: "Archive (tar.gz, zip…), unpacked", comment: "Download format: an archive Quiver unpacks into the app's folder" })}</option>
+        <option value="appimage">AppImage</option>
+        <option value="flatpak">Flatpak</option>
+      </select>
+      <small className="muted">
+        <Trans>Its updates install this kind of file when a release has one.</Trans>
+      </small>
+    </label>
+  );
+}
+
 /** Whether the library on this computer shows the app. */
 function HideButton({ id }: { id: string }) {
   const { settings, setSettings } = useLauncher();
@@ -1866,14 +2173,35 @@ function HideButton({ id }: { id: string }) {
   );
 }
 
-/** Whether Browse shows the app (browse-hidden.ts), beside its Get on its page. */
-function BrowseHideButton({ entry }: { entry: Entry }) {
+/**
+ * The app page's More (⋯) at the end of its buttons: whether Discover shows the app (browse-hidden.ts), for one not in
+ * the library, and Report a problem, whose dialog stays when the menu closes.
+ */
+function MoreActions({ entry, discover, installed, onSignIn }: { entry: Entry; discover: boolean; installed?: string; onSignIn: () => void }) {
   const { settings, setSettings } = useLauncher();
+  const spot = useRef<HTMLSpanElement>(null);
+  // The menu's button: just before the spot, which holds nothing.
+  const report = useReportProblem({ entry, installed, onSignIn, focusBack: () => spot.current?.previousElementSibling as HTMLElement | null });
   const hidden = settings.browseHidden?.some((h) => h.id === entry.id);
   return (
-    <button onClick={() => setSettings({ ...settings, browseHidden: toggleHidden(settings.browseHidden, entry) })}>
-      {hidden ? <Eye size={17} /> : <EyeOff size={17} />} {hidden ? t`Show in Browse` : t`Hide from Browse`}
-    </button>
+    <>
+      <Popover label={t({ message: "More", comment: "App page button: a menu of what's seldom wanted (hide from Discover, report a problem)" })} icon={<MoreHorizontal size={20} />} role="menu" className="more-actions" panel="card-menu-panel">
+        {(close) => (
+          <div className="game-menu" data-arrows="" onKeyDown={menuArrows}>
+            {discover && (
+              <button type="button" role="menuitem" data-item onClick={() => (close(), setSettings({ ...settings, browseHidden: toggleHidden(settings.browseHidden, entry) }))}>
+                {hidden ? <Eye size={16} aria-hidden="true" /> : <EyeOff size={16} aria-hidden="true" />} {hidden ? t`Show in Discover` : t`Hide from Discover`}
+              </button>
+            )}
+            <button type="button" role="menuitem" data-item onClick={() => (close(), report.start())}>
+              <Flag size={16} aria-hidden="true" /> <Trans comment="App page menu item: tell the maintainers something on the page is wrong or missing">Report a problem…</Trans>
+            </button>
+          </div>
+        )}
+      </Popover>
+      <span ref={spot} hidden />
+      {report.dialog}
+    </>
   );
 }
 
@@ -2438,7 +2766,11 @@ function ProgramPrompt() {
   );
 }
 
-/** Deleting an app's files takes a yes. Cancel comes first, where a controller starts, and B or Escape is Cancel too. */
+/**
+ * Deleting an app's files takes a yes. Cancel comes first, where a controller starts, and B or Escape is Cancel too.
+ * Taking an installed app out of the library asks the same way, with Keep files beside it, for files the player still
+ * wants: it leaves the library and its folder stays where it is.
+ */
 function UninstallPrompt() {
   const { confirming, confirmUninstall, uninstall, remove, library, installs } = useLauncher();
   const [portable, setPortable] = useState(false);
@@ -2459,24 +2791,37 @@ function UninstallPrompt() {
   const name = entry.projectName;
   // Out of the library too: said only when it's in there.
   const leaves = confirming.remove && library.some((i) => i.id === entry.id);
+  // Files to keep: an install of Quiver's (a local app's are the player's and always stay).
+  const keepable = leaves && going && !going.local;
   const close = () => confirmUninstall(null);
+  const go = (keepFiles: boolean) => {
+    close();
+    void (confirming.remove ? remove(entry.id, keepFiles) : uninstall(entry.id));
+    then?.();
+  };
   const executable = going?.launch?.executable && outsideFolder(going.launch.executable, going.program) ? going.launch.executable : undefined;
   return (
-    <Dialog label={t`Uninstall ${name}`} onClose={close}>
+    <Dialog label={keepable ? t`Remove ${name}` : t`Uninstall ${name}`} onClose={close}>
       <div className="detail-body uninstall-prompt">
         <h2>
-          <Trash2 size={18} /> {leaves ? t`Uninstall ${name} and remove it from your library?` : t`Uninstall ${name}?`}
+          <Trash2 size={18} /> {keepable ? t`Remove ${name} from your library?` : leaves ? t`Uninstall ${name} and remove it from your library?` : t`Uninstall ${name}?`}
         </h2>
         <p>
-          {leaves
-            ? t`Its files go to the trash, and it leaves your library.`
-            : confirming.remove
-              ? t`Its files go to the trash.`
-              : t`Its files go to the trash. ${name} stays in your library, so you can get it again.`}
+          {keepable
+            ? t`Uninstall and remove sends its files to the trash. Keep files leaves them where they are, and Locate existing install can add them back later.`
+            : leaves
+              ? t`Its files go to the trash, and it leaves your library.`
+              : confirming.remove
+                ? t`Its files go to the trash.`
+                : t`Its files go to the trash. ${name} stays in your library, so you can get it again.`}
         </p>
         {portable && (
           <p>
-            <Trans>This app may keep your saves in its folder. They&apos;ll go to the trash too.</Trans>
+            {keepable ? (
+              <Trans>This app may keep your saves in its folder. Uninstalling sends them to the trash too.</Trans>
+            ) : (
+              <Trans>This app may keep your saves in its folder. They&apos;ll go to the trash too.</Trans>
+            )}
           </p>
         )}
         {/* What it starts is somewhere else (Launch options): only its folder goes, so the player knows that stays. */}
@@ -2492,14 +2837,12 @@ function UninstallPrompt() {
           <button className="primary" autoFocus onClick={close}>
             <Trans>Cancel</Trans>
           </button>
-          <button
-            className="danger"
-            onClick={() => {
-              close();
-              void (confirming.remove ? remove(entry.id) : uninstall(entry.id));
-              then?.();
-            }}
-          >
+          {keepable && (
+            <button onClick={() => go(true)}>
+              <Trans comment="Button: takes an app out of the library and leaves its files on the computer">Keep files</Trans>
+            </button>
+          )}
+          <button className="danger" onClick={() => go(false)}>
             {leaves ? t`Uninstall and remove` : t`Uninstall`}
           </button>
         </div>
@@ -2660,6 +3003,9 @@ function PlaceAppPrompt() {
   if (!placing) return null;
   const entry = catalog[placing.id] ?? placing;
   const app = entry.projectName;
+  // Several selected to install (library-ticking.tsx): all of them in the folder chosen.
+  const also = asked?.also ?? [];
+  const count = also.length + 1;
   // The version it was going to install, when one was chosen (Choose a version…): said, so it's clear which goes.
   const version = asked?.release ? versionLabel(asked.release.version) : null;
   const moving = appMoves[placing.id];
@@ -2679,7 +3025,10 @@ function PlaceAppPrompt() {
     setError(null);
     if (!install) {
       close();
-      void get(entry, asked?.release, { ...asked?.options, to });
+      // Asked once for them all where their setup windows would open (`SetupBatch`).
+      const setups = also.length ? setupBatch() : undefined;
+      void get(entry, asked?.release, { ...asked?.options, to, ...(setups && { setups }) });
+      for (const other of also) void get(catalog[other.id] ?? other, undefined, { to, setups });
       return;
     }
     moveApp(placing.id, to).then(
@@ -2691,10 +3040,10 @@ function PlaceAppPrompt() {
     );
   };
   return (
-    <Dialog label={install ? t`Move ${app}` : version ? t`Install ${app} ${version} to` : t`Install ${app} to`} onClose={close}>
+    <Dialog label={install ? t`Move ${app}` : also.length ? plural(count, { one: "Install # app to", other: "Install # apps to" }) : version ? t`Install ${app} ${version} to` : t`Install ${app} to`} onClose={close}>
       <div className="detail-body place-app">
         <h2>
-          <FolderOpen size={18} /> {install ? <Trans>Move {app}</Trans> : version ? <Trans>Install {app} {version} to</Trans> : <Trans>Install {app} to</Trans>}
+          <FolderOpen size={18} /> {install ? <Trans>Move {app}</Trans> : also.length ? <Plural value={count} one="Install # app to" other="Install # apps to" /> : version ? <Trans>Install {app} {version} to</Trans> : <Trans>Install {app} to</Trans>}
         </h2>
         <div className="move-choice" role="radiogroup" aria-label={t`Folder`}>
           {options.map((path) => {
@@ -2729,7 +3078,7 @@ function PlaceAppPrompt() {
           {install ? (
             <Trans>It gets a folder of its own in there, with its saves and settings. Desktop and Steam shortcuts you made before point at the old place, so make them again.</Trans>
           ) : (
-            <Trans>It gets a folder of its own in there, and updates keep installing into it.</Trans>
+            also.length ? <Trans>Each gets a folder of its own in there, and updates keep installing into it.</Trans> : <Trans>It gets a folder of its own in there, and updates keep installing into it.</Trans>
           )}
         </p>
         {moving && <MovingBar moving={moving} />}
@@ -3036,6 +3385,53 @@ function UnverifiedPrompt() {
           <button onClick={() => resolve(true)}>
             <Trans>Install anyway</Trans>
           </button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+/**
+ * A setup window that opens though "Run setup programs for me" is off (`setupAsked`): an app its setup installed, which
+ * updates through it, or a Windows Installer package. Asked once for apps installed or updated together, naming them
+ * all (`SetupBatch`). Running it is the default, as the player just asked for the install.
+ */
+function SetupPrompt() {
+  const { askingSetup, asking, choice } = useLauncher();
+  // After a file choice or another question open for an app, not on top of it.
+  if (!askingSetup || asking || choice) return null;
+  return <SetupPromptDialog key={askingSetup.id} question={askingSetup} />;
+}
+
+function SetupPromptDialog({ question }: { question: SetupAsking }) {
+  const { entries, update, resolve } = question;
+  const count = entries.length;
+  const name = entries[0].projectName;
+  const names = new Intl.ListFormat(i18n.locale, { type: "conjunction" }).format(entries.map((e) => e.projectName));
+  const title = count > 1 ? plural(count, { one: "Open the setup program of # app?", other: "Open the setup programs of # apps?" }) : t`Open ${name}'s setup program?`;
+  return (
+    <Dialog label={title} onClose={() => resolve(false)}>
+      <div className="detail-body setup-prompt">
+        <h2>
+          <Package size={18} /> {title}
+        </h2>
+        <p>
+          {count > 1
+            ? update
+              ? t`These apps update with their own setup programs: ${names}. Quiver opens them one at a time, and you finish each one there.`
+              : t`These apps install with their own setup programs: ${names}. Quiver opens them one at a time, and you finish each one there.`
+            : update
+              ? t`${name} updates with its own setup program. Quiver opens it, and you finish it there.`
+              : t`${name} installs with its own setup program. Quiver opens it, and you finish it there.`}
+        </p>
+        <p className="muted">
+          <Trans>To have Quiver run setup programs without asking, turn on Run setup programs for me in Settings › Apps folder.</Trans>
+        </p>
+        <div className="row">
+          <button className="primary" autoFocus onClick={() => resolve(true)}>
+            {count > 1 ? t`Run their setups` : t`Run its setup`}
+          </button>
+          <button onClick={() => resolve(false)}>{count > 1 ? t`Skip them` : t`Cancel`}</button>
         </div>
       </div>
     </Dialog>

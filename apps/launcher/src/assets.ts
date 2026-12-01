@@ -1,7 +1,7 @@
 import type { Asset, Os } from "@quiverlauncher/api";
 
 /** Checksums, signatures, symbols and source archives: never the app itself. */
-const AUXILIARY =
+export const AUXILIARY =
   /\.(json|sha\d*|md5|sig|asc|minisig|pdb|txt)$|(^|[._-])(checksums?|sha\d*sums?|sources?|src|debug|symbols)([._-]|$)/i;
 /** What the launcher can install, best first. */
 const FORMATS = [
@@ -90,17 +90,19 @@ export function otherSystems(assets: Asset[], os: Os, arch: string): Os[] {
  * The newest of these releases (newest first) that this computer can install, as the catalog's verified release may
  * only have another system's build. With `platform`, it keeps to that system's build: an update doesn't move a player
  * between a native build and Windows' through Wine. Only where none has a native build does one here take Windows',
- * as an app that came over from Quiver Launcher 3 may be running that without saying so.
+ * as an app that came over from Quiver Launcher 3 may be running that without saying so. `files` is the player's own
+ * release files filter.
  */
 export function releaseFor<R extends { assets: Asset[] }>(
   releases: R[],
   os: Os,
   arch: string,
-  { filter, kind, platform }: { filter?: (release: R) => string | undefined; kind?: "msi" | "files"; platform?: Os } = {},
+  { filter, kind, platform, files }: { filter?: (release: R) => string | undefined; kind?: "msi" | "files"; platform?: Os; files?: string } = {},
 ): R | undefined {
-  const runs = (r: R) => bestAssets(r.assets, os, arch, filter?.(r), kind).length > 0;
+  // The player's own release files filter (`wantedFiles`) first: a release without a file it keeps has none here.
+  const runs = (r: R) => bestAssets(wantedFiles(r.assets, files), os, arch, filter?.(r), kind).length > 0;
   if (!platform) return releases.find(runs);
-  const own = releases.find((r) => hasBuildFor(r.assets, os, arch, platform, filter?.(r), kind));
+  const own = releases.find((r) => hasBuildFor(wantedFiles(r.assets, files), os, arch, platform, filter?.(r), kind));
   return own ?? (platform === os ? releases.find(runs) : undefined);
 }
 
@@ -126,6 +128,71 @@ export function bestAssets(assets: Asset[], os: Os, arch: string, filter?: strin
     .map((a) => ({ a, rank: archRank(a, arch) * (FORMATS.length + 1) + (os === "android" && isApk(a.filename) ? 0 : formatRank(a.filename) + 1) }))
     .sort((x, y) => x.rank - y.rank);
   return ranked.filter((r) => r.rank === ranked[0].rank).map((r) => r.a);
+}
+
+/** An AppImage, which runs as the one file it is, where an archive is unpacked into the app's folder. */
+export const isAppImage = (name: string) => /\.appimage$/i.test(name);
+
+/** The kinds of file a Linux build can come as, for the player to choose between: unpacked, an AppImage, a Flatpak bundle. */
+export const LINUX_FORMATS = ["archive", "appimage", "flatpak"] as const;
+export type LinuxFormat = (typeof LINUX_FORMATS)[number];
+/**
+ * The player's preferred kind for new Linux installs (Settings > Apps, Download format): `automatic`, or unset, asks
+ * when a release has more than one. `preferFlatpak` is an earlier test build's checkbox, read until a format is chosen.
+ */
+export type InstallPreference = "automatic" | LinuxFormat;
+export const installPreference = (settings: { preferredInstallFormat?: InstallPreference; preferFlatpak?: boolean }): InstallPreference =>
+  settings.preferredInstallFormat ?? (settings.preferFlatpak ? "flatpak" : "automatic");
+
+/** Which of the Linux kinds a file is: none for a bare program, a Windows installer or an APK. */
+export const linuxFormat = (name: string): LinuxFormat | undefined => {
+  const format = installFormat(name);
+  return (LINUX_FORMATS as readonly string[]).includes(format) ? (format as LinuxFormat) : undefined;
+};
+
+/**
+ * The files `bestAssets` takes, and on Linux the same build's other kinds beside it: an archive, an AppImage and a
+ * Flatpak bundle, as Birdman 64 releases a tar.gz and an AppImage. They run differently, so the player picks the one
+ * they want, rather than Quiver taking the archive unasked; with a `preference` (`installPreference`) other than
+ * `automatic`, that kind, when the release has it. Of a Windows build through Wine, only `bestAssets`'.
+ */
+export function formatChoices(
+  assets: Asset[],
+  os: Os,
+  arch: string,
+  filter?: string,
+  kind?: "msi" | "files",
+  platform?: Os,
+  preference: InstallPreference = "automatic",
+): Asset[] {
+  const best = bestAssets(assets, os, arch, filter, kind, platform);
+  if (os !== "linux" || !best.length || best[0].os === "windows") return best;
+  // As well suited to this computer as the best: the same system's build, for its architecture just as much.
+  const same = (a: Asset) => a.os === best[0].os && archRank(a, arch) === archRank(best[0], arch);
+  const all = [...best];
+  for (const format of LINUX_FORMATS) {
+    const ofFormat = bestAssets(assets.filter((a) => linuxFormat(a.filename) === format), os, arch, filter, kind, platform).filter(same);
+    all.push(...ofFormat.filter((a) => !all.includes(a)));
+  }
+  const preferred = preference === "automatic" ? [] : all.filter((a) => linuxFormat(a.filename) === preference);
+  return preferred.length ? preferred : all;
+}
+
+/**
+ * The kind an installed app is, for its updates to keep to (`keepFormat`): what it was installed from, else what the
+ * file the player picked before is, else an AppImage when it starts one, else unpacked.
+ */
+export function installedFormat(install: { format?: string; executables: string[]; program?: string }, picked?: Asset): LinuxFormat {
+  if ((LINUX_FORMATS as readonly (string | undefined)[]).includes(install.format)) return install.format as LinuxFormat;
+  const fromPick = picked && linuxFormat(picked.filename);
+  if (fromPick) return fromPick;
+  return [...install.executables, install.program ?? ""].some(isAppImage) ? "appimage" : "archive";
+}
+
+/** An update's files, kept to the kind the app is installed as (`installedFormat`), when the release has it. */
+export function keepFormat(candidates: Asset[], format: LinuxFormat): Asset[] {
+  const same = candidates.filter((a) => linuxFormat(a.filename) === format);
+  return same.length ? same : candidates;
 }
 
 /**
@@ -165,7 +232,8 @@ export function pickedBefore(assets: Asset[], pick?: string): Asset | undefined 
 /**
  * A filter that keeps picking the file the player chose among several, in
  * later releases too: the longest part of its name, without version numbers,
- * that no other file's name has. Its whole name when no part is its own.
+ * that no other file's name has. Else its format (".appimage"), when no other file has it, as for the same build
+ * released as an AppImage and an archive. Its whole name when neither is its own.
  */
 export function assetFilterFor(chosen: string, files: string[]): string {
   const name = chosen.toLowerCase();
@@ -173,8 +241,10 @@ export function assetFilterFor(chosen: string, files: string[]): string {
   // Platform and format words name the computer, not the app: a filter with one would miss on another computer.
   const PLATFORM = /(?:^|[\s._-])(?:windows|win(?:32|64)?|linux|macos|mac|osx|x64|x86(?:[_-]64)?|amd64|arm64|aarch64|universal|portable)(?=$|[\s._-])/g;
   const trim = (part: string) => part.replace(/^[\s._-]+|[\s._-]+$/g, "");
+  const FORMAT = /\.(?:zip|7z|tar(?:\.(?:gz|xz|zst|bz2))?|tgz|txz|tzst|tbz2?|rar|appimage|flatpak|exe|apk|msi)$/;
+  const format = FORMAT.exec(name)?.[0];
   const parts = name
-    .replace(/\.(?:zip|7z|tar(?:\.(?:gz|xz|zst|bz2))?|tgz|txz|tzst|tbz2?|rar|appimage|flatpak|exe|apk|msi)$/, "")
+    .replace(FORMAT, "")
     .replace(PLATFORM, " ")
     .split(/v?\d+(?:[._-]\d+)+/)
     .map(trim);
@@ -183,6 +253,59 @@ export function assetFilterFor(chosen: string, files: string[]): string {
     [...parts, ...words]
       .filter((p) => p.length >= 2)
       .sort((a, b) => b.length - a.length)
-      .find((p) => !others.some((o) => o.includes(p))) ?? name
+      .find((p) => !others.some((o) => o.includes(p))) ??
+    (format && !others.some((o) => o.endsWith(format)) ? format : name)
   );
 }
+
+/** One pattern of a player's release files filter: a file it fits, and whether it leaves files out (`!`). */
+type FilePattern = { out: boolean; fits: (name: string) => boolean };
+
+/**
+ * A player's release files filter, as Quiver Launcher 3's release asset filter read it and more: patterns separated by
+ * commas or new lines. Plain text is found anywhere in a file's name; with `*` (any text) or `?` (one character) it must
+ * fit the whole name, so `*portable*x64*` fits `Game_portable_1.0_x64.zip`; `/…/` is a regular expression. One that
+ * starts with `!` leaves the files it fits out. Never minds capitals. `bad` holds the patterns that aren't valid.
+ */
+export function parseFileFilter(filter: string | undefined): { patterns: FilePattern[]; bad: string[] } {
+  const patterns: FilePattern[] = [];
+  const bad: string[] = [];
+  for (const part of (filter ?? "").split(/[,\n]/)) {
+    const text = part.trim();
+    const out = text.startsWith("!");
+    const body = (out ? text.slice(1) : text).trim();
+    if (!body) {
+      if (out) bad.push(text);
+      continue;
+    }
+    const regex = /^\/(.+)\/([a-z]*)$/i.exec(body);
+    if (regex) {
+      try {
+        const re = new RegExp(regex[1], regex[2].replace(/[gyi]/gi, "") + "i");
+        patterns.push({ out, fits: (name) => re.test(name) });
+      } catch {
+        bad.push(text);
+      }
+      continue;
+    }
+    if (/[*?]/.test(body)) {
+      const re = new RegExp(`^${body.replace(/[.+^${}()|[\]\\/]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "is");
+      patterns.push({ out, fits: (name) => re.test(name) });
+      continue;
+    }
+    const lower = body.toLowerCase();
+    patterns.push({ out, fits: (name) => name.toLowerCase().includes(lower) });
+  }
+  return { patterns, bad };
+}
+
+/** Whether a release file passes a player's release files filter (`parseFileFilter`): any file, without one. */
+export function fileWanted(name: string, filter: string | undefined): boolean {
+  const { patterns } = parseFileFilter(filter);
+  const wanted = patterns.filter((p) => !p.out);
+  return (!wanted.length || wanted.some((p) => p.fits(name))) && !patterns.some((p) => p.out && p.fits(name));
+}
+
+/** The release files a player's release files filter keeps: all of them, without one. */
+export const wantedFiles = <A extends Pick<Asset, "filename">>(assets: A[], filter: string | undefined): A[] =>
+  filter?.trim() ? assets.filter((a) => fileWanted(a.filename, filter)) : assets;

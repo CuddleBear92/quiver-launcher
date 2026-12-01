@@ -8,7 +8,7 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { cacheAsk, requestCache, subscribeCacheAsk } from "./cache-signal";
 import type { Client, Entry, Os, Release } from "@quiverlauncher/api";
-import { cacheNames, cacheOf, cacheTargets, sourceArchive, fetches, fits, installedTargets, protectedFiles, sameVersion, type Cache, type CacheTarget, type CacheUse } from "./cache";
+import { cacheNames, cacheOf, cacheTargets, sourceArchive, fetches, fits, replacedBy, replaces, installedTargets, protectedFiles, sameVersion, type Cache, type CacheTarget, type CacheUse } from "./cache";
 import { native, type CacheStatus, type InstallRequest } from "./native";
 import { catalogOs, useLauncher } from "./store";
 import { readmeImages } from "@quiverlauncher/ui/markdown";
@@ -58,7 +58,12 @@ const whyOf = (e: unknown): CacheFile["why"] => (e === "blocked" || e === "misma
 
 export type FetchDeps = {
   client: Pick<Client, "apps" | "releases" | "app">;
-  native: { cacheHas: (dir: string, checksums: string[]) => Promise<boolean[]>; cacheStatus: (dir: string) => Promise<CacheStatus>; cacheFetch: (request: InstallRequest) => Promise<void> };
+  native: {
+    cacheHas: (dir: string, checksums: string[]) => Promise<boolean[]>;
+    cacheStatus: (dir: string) => Promise<CacheStatus>;
+    cacheFetch: (request: InstallRequest) => Promise<void>;
+    cacheRemove: (dir: string, hashes?: string[]) => Promise<void>;
+  };
   /** Selected titles: an app's entry, as the launcher knows it or the catalog has it; none when it's gone. */
   entryOf: (app: { id: string; slug: string }) => Promise<Entry | undefined>;
   here: { os: Os; arch: string };
@@ -119,7 +124,7 @@ async function releasesOf(cache: Cache, deps: FetchDeps, slug: string): Promise<
 }
 
 /** A target as a request to the cache alone (cache.rs's fetch_to_cache). */
-export function fetchRequest(target: CacheTarget, cache: Cache, protect: string[]): InstallRequest {
+export function fetchRequest(target: CacheTarget, cache: Cache, protect: string[], room = 0): InstallRequest {
   const use: CacheUse = {
     dir: cache.dir,
     keep: true,
@@ -129,7 +134,9 @@ export function fetchRequest(target: CacheTarget, cache: Cache, protect: string[
     slug: target.slug,
     // Installed only keeps an app's installed version alone.
     ...(cache.mode === "installed" && { onlyThis: true }),
-    ...(cache.limit !== undefined && { limit: cache.limit }),
+    // `room`: what the app's older versions it replaces take, which go once it's in, so nothing else is rotated out
+    // to make room for it meanwhile.
+    ...(cache.limit !== undefined && { limit: cache.limit + room }),
     protect,
   };
   return { id: target.app, url: target.asset.url, filename: target.asset.filename, checksum: target.asset.checksum, folder: target.slug, filesToAdd: [], version: target.version, cache: use };
@@ -140,6 +147,18 @@ export function sourceRequest(entry: Pick<Entry, "id" | "slug">, version: string
   const use: CacheUse = { dir: cache.dir, keep: true, app: entry.id, version, slug: entry.slug, source: true, ...(cache.limit !== undefined && { limit: cache.limit }), protect };
   return { id: entry.id, url: archive.url, filename: archive.filename, folder: entry.slug, filesToAdd: [], version, cache: use };
 }
+
+/**
+ * The apps a run found nothing more to fetch for, and at which release: the next runs of this launcher pass them by
+ * until the catalog lists a newer one, in place of asking for every app's releases every few hours. Every latest
+ * needs no memory where it keeps one file an app: the file kept says as much, across restarts too.
+ */
+const settled = new Map<string, { sign: string; files: boolean }>();
+/** Forgets which apps were up to date; for tests. */
+export const forgetSettled = () => settled.clear();
+/** What a settled app was settled for: a change to any of it has the app's releases read again. */
+const signOf = (cache: Cache, version: string) => [cache.dir, cache.mode, cache.allPlatforms, cache.sources, cache.limit, version].join("|");
+const plain = (version: string) => version.trim().replace(/^v/i, "");
 
 /**
  * One run: every file the cache should keep and doesn't, fetched while it fits. `stopped` ends it between files (the
@@ -153,8 +172,12 @@ export async function runCacheFetch(cache: Cache, deps: FetchDeps, report: (s: F
   show();
   const status = await deps.native.cacheStatus(cache.dir);
   let used = status.bytes;
+  // What's kept now, as the run changes it: Every latest and Selected titles replace an app's older versions.
+  let kept = status.entries;
   // The apps' versions whose source code is kept already.
-  const sources = new Set(status.entries.filter((f) => f.source).flatMap((f) => f.apps.map((o) => `${o.app}@${o.version}`)));
+  const sources = new Set(status.entries.filter((f) => f.source).flatMap((f) => f.apps.map((o) => `${o.app}@${plain(o.version)}`)));
+  // Every latest and Hoarder list the catalog afresh, so each app comes with its newest release as the site has it now.
+  const walks = cache.mode === "latest" || cache.mode === "hoarder";
   const installed = new Map((deps.installed?.() ?? []).map((i) => [i.id, i]));
   for await (const entry of appsOf(cache, deps, (n) => (state.ofApps = n), only)) {
     if (stopped()) break;
@@ -162,6 +185,24 @@ export async function runCacheFetch(cache: Cache, deps: FetchDeps, report: (s: F
     state.current = { name: entry.projectName };
     show();
     const install = installed.get(entry.id);
+    // The newest release the catalog lists for it ("" for none); unknown for a rolling release, whose files change
+    // under one version, and in the modes that go by what the launcher already knew of the app.
+    const newest = walks && !entry.verified?.rolling ? (entry.verified?.version ?? "") : undefined;
+    const sign = newest === undefined ? undefined : signOf(cache, newest);
+    let onDisk = false;
+    if (newest !== undefined) {
+      onDisk = !!newest && kept.some((f) => !f.source && f.apps.some((o) => o.app === entry.id && sameVersion(o.version, newest)));
+      const was = settled.get(entry.id);
+      const filesKept = (was !== undefined && was.sign === sign && (!was.files || !newest || onDisk)) || (cache.mode === "latest" && !cache.allPlatforms && onDisk);
+      const sourceKept = !cache.sources || !newest || sources.has(`${entry.id}@${plain(newest)}`);
+      // Nothing newer than what's kept: its releases needn't be asked for.
+      if (filesKept && sourceKept) {
+        if (!stopped()) await deps.keepReadme?.(entry).catch(() => {});
+        continue;
+      }
+    }
+    // Whether everything the app should have kept is, once this pass is through.
+    let done = true;
     let targets: CacheTarget[];
     // The release whose source code is kept: the installed one, else the newest.
     let latest: Release | undefined;
@@ -169,14 +210,14 @@ export async function runCacheFetch(cache: Cache, deps: FetchDeps, report: (s: F
       latest = install && (await releaseOf(deps, entry.slug, install.version).catch(() => undefined));
       targets = latest && install ? installedTargets(entry, latest, install, cache, deps.here) : [];
     } else {
-      const releases = await releasesOf(cache, deps, entry.slug).catch(() => []);
+      const releases = await releasesOf(cache, deps, entry.slug).catch(() => ((done = false), []));
       latest = releases[0];
       targets = cacheTargets(entry, releases, cache, deps.here);
     }
     // Its README, as the site has it now, for its page while the site can't be reached.
     if (!stopped()) await deps.keepReadme?.(entry).catch(() => {});
     // Keep source code: the release's, as its host archives its tag, unless it's kept already.
-    if (cache.sources && latest && !sources.has(`${entry.id}@${latest.version}`) && !stopped()) {
+    if (cache.sources && latest && !sources.has(`${entry.id}@${plain(latest.version)}`) && !stopped()) {
       const project = await deps.projectOf?.(entry.slug).catch(() => undefined);
       const archive = project && sourceArchive(project, latest.version);
       if (archive) {
@@ -187,7 +228,7 @@ export async function runCacheFetch(cache: Cache, deps: FetchDeps, report: (s: F
         try {
           await deps.native.cacheFetch(sourceRequest(entry, latest.version, archive, cache, deps.protect()));
           state.fetched++;
-          sources.add(`${entry.id}@${latest.version}`);
+          sources.add(`${entry.id}@${plain(latest.version)}`);
           note({ ...file, state: "kept", at: Date.now() });
         } catch (e) {
           if (e === "cancelled") {
@@ -195,17 +236,21 @@ export async function runCacheFetch(cache: Cache, deps: FetchDeps, report: (s: F
             break;
           }
           state.failed++;
+          done = false;
           note({ ...file, state: "failed", why: whyOf(e), at: Date.now() });
         }
       }
     }
-    if (!targets.length) continue;
-    const held = await deps.native.cacheHas(cache.dir, targets.map((t) => t.asset.checksum)).catch(() => targets.map(() => false));
+    const held = targets.length ? await deps.native.cacheHas(cache.dir, targets.map((t) => t.asset.checksum)).catch(() => targets.map(() => false)) : [];
     for (const [i, target] of targets.entries()) {
       if (stopped()) break;
       if (held[i]) continue;
-      if (!fits(target.asset, used, cache.limit)) {
+      // Every latest and Selected titles keep an app's newest release alone: its older versions make room for it.
+      const old = replaces(cache) ? replacedBy(kept, target.app, target.version, deps.protect()) : [];
+      const room = old.reduce((n, f) => n + f.size, 0);
+      if (!fits(target.asset, used - room, cache.limit)) {
         state.noRoom++;
+        done = false;
         continue;
       }
       state.current = { name: entry.projectName, version: target.version, filename: target.asset.filename, received: 0, total: target.asset.size ?? null };
@@ -213,9 +258,16 @@ export async function runCacheFetch(cache: Cache, deps: FetchDeps, report: (s: F
       note(file);
       show();
       try {
-        await deps.native.cacheFetch(fetchRequest(target, cache, deps.protect()));
+        await deps.native.cacheFetch(fetchRequest(target, cache, deps.protect(), room));
         state.fetched++;
         used += target.asset.size ?? 0;
+        if (old.length) {
+          const gone = new Set(old.map((f) => f.hash));
+          await deps.native.cacheRemove(cache.dir, [...gone]).then(
+            () => ((used -= room), (kept = kept.filter((f) => !gone.has(f.hash)))),
+            () => {},
+          );
+        }
         note({ ...file, state: "kept", received: file.total ?? undefined, at: Date.now() });
       } catch (e) {
         if (e === "cancelled") {
@@ -223,9 +275,13 @@ export async function runCacheFetch(cache: Cache, deps: FetchDeps, report: (s: F
           break;
         }
         state.failed++;
+        done = false;
         note({ ...file, state: "failed", why: whyOf(e), at: Date.now() });
       }
     }
+    if (sign !== undefined && done && !stopped())
+      // A file another app keeps already (the same checksum) isn't kept under this one: nothing of its own to find next time.
+      settled.set(entry.id, { sign, files: onDisk || targets.some((_, i) => !held[i]) });
   }
   state.running = false;
   state.current = undefined;

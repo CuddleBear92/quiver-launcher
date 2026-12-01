@@ -9,15 +9,21 @@ mod discord;
 #[cfg(windows)]
 mod elevate;
 mod flatpak;
+mod game_log;
 mod gamepad;
 mod host;
 mod install;
 mod keyboard;
 mod launch;
+mod links;
 mod mods;
+mod net;
 mod move_journal;
 mod msi;
 mod own_copy;
+mod port_config;
+mod port_prepare;
+mod port_setup;
 mod picker;
 mod provider_http;
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -28,6 +34,8 @@ mod secrets;
 mod session;
 mod setup;
 mod shortcut;
+mod shortcut_play;
+mod shortcut_upgrade;
 mod snapshots;
 mod specs;
 mod steam;
@@ -100,6 +108,8 @@ struct Config {
     steam_deck: bool,
     /// How this copy was installed, sent with usage data (update.rs).
     package: &'static str,
+    /// Started by a shortcut, with no window (shortcut_play.rs): what for.
+    shortcut: shortcut_play::Started,
 }
 
 /// Steam is running Quiver as one of its games, so it would overwrite a new shortcut as it closes.
@@ -145,6 +155,7 @@ fn config(app: tauri::AppHandle, data: State<Data>) -> Config {
         os_version: device::os_version(),
         steam_deck: device::steam_deck(|name| std::env::var(name).ok(), device::board_vendor()),
         package: update::package(),
+        shortcut: shortcut_play::started(&std::env::args().collect::<Vec<_>>()),
     }
 }
 
@@ -304,7 +315,7 @@ async fn cache_readme_save(dir: String, app: String, slug: String, readme: cache
     if cache::readme_is(&at, &app, &slug, &cache::readme_hash(&readme)) {
         return Ok(false);
     }
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .user_agent("QuiverLauncher/4")
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -442,6 +453,7 @@ fn present_app_dir(data: &Data, folder: &str, dir: Option<String>) -> Result<Pat
 /// What starts an installed app: its program, or Wine (on Linux) or `open` (a macOS .app) with it.
 /// `program` is one the player picked: exactly that file, never a guess.
 fn target(data: &Data, folder: &str, dir: Option<String>, preferred: &[String], wine: bool, program: Option<String>, options: &launch::LaunchOptions) -> Result<shortcut::Target, String> {
+    let app_folder = app_dir(data, folder, dir.clone()).ok();
     let (exe, wine) = match (&options.executable, program) {
         // The program the player chose in Launch options.
         // A full path is one anywhere, such as a game an installer in the app's folder put on another drive: it starts
@@ -524,10 +536,23 @@ fn target(data: &Data, folder: &str, dir: Option<String>, preferred: &[String], 
         None => (exe.clone(), vec![], false),
     };
     let copies = &options.copies;
+    let setup_file = options.setup_file.as_deref();
+    let plain = options.plain;
     let mut options = launch::parse(options.command.as_deref().unwrap_or_default())?;
     // The player's own copies of the game, as the catalog says to give them (own_copy.rs), before their own options.
     // Through Wine or Proton (Quiver's or Steam's), the game reads a Windows path.
-    let (copy_args, copy_env) = launch::copy_words(copies, OS == "linux" && (program != exe || steam_proton));
+    let windows_paths = OS == "linux" && (program != exe || steam_proton);
+    let (mut copy_args, mut copy_env) = launch::copy_words(copies, windows_paths);
+    // Then what the port's own setup file starts its program with (port_setup.rs).
+    let words = app_folder.as_deref().filter(|_| !plain).and_then(|d| {
+        let m = port_setup::read(d, setup_file)?;
+        let ran = port_prepare::ran(&data.0, &m, d);
+        port_setup::start_words(&m, d, &exe, windows_paths, &port_config::picks(&data.0, d), ran)
+    });
+    if let Some(words) = words {
+        copy_args.extend(words.args);
+        copy_env.extend(words.env);
+    }
     options.after.splice(0..0, copy_args);
     options.env.splice(0..0, copy_env);
     // `open` keeps the arguments it's given for itself unless they follow --args.
@@ -612,13 +637,26 @@ fn start(
     let wine = program == Path::new("wine");
     let mut command = host::command(&program);
     command.args(&args).envs(env).current_dir(&target.dir);
+    // Its output, in a log of its own (game-logs/), so a game that fails can say why (game_log.rs). A file rather
+    // than a pipe: the game outlives the launcher, and a pipe would close under it.
+    // Named for the app, and not started again under one that's already running.
+    let already = id.as_ref().is_some_and(|id| app.state::<Running>().has(id));
+    let log = game_log::GameLog::new(&data.0, id.as_deref().unwrap_or(folder), !already);
+    // The values the port's own setup file asks for in its settings files (port_config.rs), before it reads them. Not
+    // under a copy already running, which may be writing them itself.
+    if let Some(d) = app_folder.as_deref().filter(|_| !already) {
+        if let Some(m) = port_setup::read(d, launch.setup_file.as_deref()).filter(|m| port_setup::starts(m, d, &target.exe)) {
+            let game = launch::port_inputs(&launch.copies).remove("game");
+            port_config::at_start(&m, d, OS == "linux" && (target.program != target.exe || target.steam_proton), game.as_deref());
+        }
+    }
     let spawned: std::io::Result<session::Started> = sandbox::check(&program)
         .and_then(|_| {
             sandbox::game(command)
                 // The game outlives the launcher's console; it shouldn't hold it open.
                 .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stdout(log.stdio())
+                .stderr(log.stdio())
                 .spawn()
         })
         .map(session::Started::Child);
@@ -644,13 +682,28 @@ fn start(
             // Its folder tells the game's other processes apart only when it's the app's own: a program elsewhere may sit
             // in a folder others share (/usr/bin, say), whose every program would count as the game.
             let own = app_folder.as_ref().is_some_and(|f| session::inside(&target.exe, f)).then(|| target.dir.clone());
-            session::track(game, own, move |seconds| {
+            let folder = folder.to_string();
+            // What the port's own setup file says its exit codes mean (port_setup.rs).
+            let manifest = app_folder.as_deref().and_then(|d| port_setup::read(d, launch.setup_file.as_deref()).map(|m| (m, d.to_path_buf())));
+            let exe = target.exe.clone();
+            session::track(game, own, move |ended| {
+                // A code the port explains: its message, or nothing for a normal close. Otherwise, it closed with an
+                // error right after starting, or crashed: the page offers to report it. Not a second copy of an app
+                // already running, whose output is mixed with the first's.
+                let explained = manifest.as_ref().and_then(|(m, dir)| game_log::explained(&ended, id.clone(), &folder, |code| port_setup::exit(m, dir, &exe, code)));
+                let failure = match explained {
+                    Some(said) => said,
+                    None => game_log::failure(&ended, id.clone(), &folder, &log),
+                };
+                if let Some(failure) = failure.filter(|_| !already) {
+                    let _ = app.emit("app-failed", failure);
+                }
                 let Some(id) = id else { return };
                 app.state::<Running>().closed(&id);
                 if shown {
                     app.state::<discord::Presence>().closed(&id);
                 }
-                if let Some(seconds) = seconds {
+                if let Some(seconds) = ended.seconds {
                     let _ = app.emit("app-closed", Played { id, seconds });
                 }
             });
@@ -983,7 +1036,7 @@ fn cloud_link(url: &str) -> Result<reqwest::Url, String> {
 }
 
 fn cloud_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder().user_agent("QuiverLauncher/4").connect_timeout(std::time::Duration::from_secs(15)).build().map_err(|e| e.to_string())
+    crate::net::client_builder().user_agent("QuiverLauncher/4").connect_timeout(std::time::Duration::from_secs(15)).build().map_err(|e| e.to_string())
 }
 
 /// Sends one of an app's backups to the link the site signed for it, with the headers that link was signed with.
@@ -1261,8 +1314,11 @@ async fn shortcut_icon(data: &Data, request: &shortcut::ShortcutRequest) -> Opti
 #[tauri::command]
 async fn create_shortcut(app: tauri::AppHandle, request: shortcut::ShortcutRequest) -> Result<String, String> {
     let data = app.state::<Data>();
-    let target = target(&data, &request.folder, request.dir.clone(), &request.preferred, request.wine, request.program.clone(), &request.launch)?;
-    let icon = shortcut_icon(&data, &request).await;
+    // Whether it can start now, said here rather than when the shortcut is used.
+    let game = target(&data, &request.folder, request.dir.clone(), &request.preferred, request.wine, request.program.clone(), &request.launch)?;
+    // Through Quiver, so its saves sync first and are backed up after (shortcut_play.rs).
+    let target = shortcut_play::shortcut_target(&request.id);
+    let icon = shortcut_icon(&data, &request).await.or_else(|| cfg!(windows).then(|| game.exe.clone()));
     let path = shortcut::desktop(&target, &request.name, icon.as_deref())?;
     Ok(format!("{} is on your desktop.", path.file_name().unwrap_or_default().to_string_lossy()))
 }
@@ -1271,9 +1327,12 @@ async fn create_shortcut(app: tauri::AppHandle, request: shortcut::ShortcutReque
 #[tauri::command]
 async fn add_to_steam(app: tauri::AppHandle, request: shortcut::ShortcutRequest) -> Result<String, String> {
     let data = app.state::<Data>();
-    let target = target(&data, &request.folder, request.dir.clone(), &request.preferred, request.wine, request.program.clone(), &request.launch)?;
+    // Whether it can start now, said here rather than when Steam starts it.
+    let game = target(&data, &request.folder, request.dir.clone(), &request.preferred, request.wine, request.program.clone(), &request.launch)?;
+    // Through Quiver, so its saves sync first and are backed up after (shortcut_play.rs).
+    let target = shortcut_play::shortcut_target(&request.id);
     steam::account()?;
-    let icon = shortcut_icon(&data, &request).await;
+    let icon = shortcut_icon(&data, &request).await.or_else(|| cfg!(windows).then(|| game.exe.clone()));
     let folder = install::plain_name(&request.folder)?;
     let mut art: Vec<(String, PathBuf)> = Vec::new();
     let pictures = [("", &request.art.header), ("p", &request.art.capsule), ("_hero", &request.art.hero), ("_logo", &request.art.logo), ("_icon", &request.art.icon)];
@@ -1286,70 +1345,65 @@ async fn add_to_steam(app: tauri::AppHandle, request: shortcut::ShortcutRequest)
             }
         }
     }
-    // On Linux a `.desktop` names the app's own program, so Steam stores it as
-    // the shortcut's program and starts it in the game's folder (a game that
-    // needs environment variables is named through a script instead). A Windows
-    // game Steam itself runs with Proton is named the same way, so Steam keeps
-    // its Proton and the player's launch options.
+    let _ = game;
+    put_in_steam(&data, &request.name, folder, &target, icon.as_deref(), art)
+}
+
+/// Quiver's own artwork for its Steam shortcut, by grid file suffix: the portrait and wide capsules, the hero and the
+/// logo over it. Its icon is the app's.
+const QUIVER_STEAM_ART: [(&str, &[u8]); 5] = [
+    ("", include_bytes!("../steam-art/header.png")),
+    ("p", include_bytes!("../steam-art/capsule.png")),
+    ("_hero", include_bytes!("../steam-art/hero.png")),
+    ("_logo", include_bytes!("../steam-art/logo.png")),
+    ("_icon", include_bytes!("../icons/128x128@2x.png")),
+];
+
+/// Adds Quiver Launcher itself to Steam as a non-Steam game, with its own artwork, so it starts from Steam's
+/// library, Big Picture or a Steam Deck's Game Mode; says what happened.
+#[tauri::command]
+async fn add_quiver_to_steam(app: tauri::AppHandle) -> Result<String, String> {
+    let data = app.state::<Data>();
+    steam::account()?;
+    let folder = "quiver-launcher";
+    let dir = data.0.join("steam-art");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut art: Vec<(String, PathBuf)> = Vec::new();
+    for (suffix, bytes) in QUIVER_STEAM_ART {
+        let path = dir.join(format!("{folder}{suffix}.png"));
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        art.push((suffix.into(), path));
+    }
+    // Windows shows a program's own icon best; elsewhere the PNG.
+    let icon = if cfg!(windows) { std::env::current_exe().ok() } else { Some(dir.join(format!("{folder}_icon.png"))) };
+    put_in_steam(&data, "Quiver Launcher", folder, &shortcut_play::quiver_target(), icon.as_deref(), art)
+}
+
+/// Puts a shortcut in Steam with its artwork, at once or, while Steam runs, as it allows; says what happened.
+fn put_in_steam(data: &Data, name: &str, folder: &str, target: &shortcut::Target, icon: Option<&Path>, art: Vec<(String, PathBuf)>) -> Result<String, String> {
+    // On Linux a `.desktop` names Quiver and its arguments, so Steam stores
+    // Quiver as the shortcut's program and the arguments as its launch
+    // options. Quiver runs a Windows game with Proton itself, as Play does.
     #[cfg(target_os = "linux")]
     {
-        if target.steam_proton {
-            return add_proton(&data, &request.name, folder, &target, icon.as_deref(), art);
-        }
-        return add_native(&data, &request.name, folder, &target, icon.as_deref(), art);
+        add_native(data, name, folder, target, icon, art)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let mut shortcut = steam::Shortcut::new(&request.name, &target, icon.as_deref());
+        let mut shortcut = steam::Shortcut::new(name, target, icon);
         shortcut.art = art;
         let proton = if shortcut.proton { " It's set to run with Proton." } else { "" };
         if !steam::running() {
             steam::apply(&shortcut)?;
-            return Ok(format!("{} is in Steam.{proton} Start Steam to see it.", request.name));
+            return Ok(format!("{name} is in Steam.{proton} Start Steam to see it."));
         }
         // Steam overwrites its shortcuts as it closes, so a waiting copy writes them after.
         if steam_runs_us() {
             return Err("Steam is running Quiver, so it can't add games now. Switch to Desktop Mode (or close Steam) and add it from there.".into());
         }
-        queue_steam(&data, folder, &shortcut)?;
-        Ok(format!("{} will be added to Steam when Steam closes.{proton} Restart Steam to see it.", request.name))
+        queue_steam(data, folder, &shortcut)?;
+        Ok(format!("{name} will be added to Steam when Steam closes.{proton} To see it, exit Steam (Steam > Exit), wait a few seconds, then start it again."))
     }
-}
-
-/// Adds a Windows game Steam runs with its own Proton: a `.desktop` naming the
-/// game, so Steam stores the game as the program and applies a compat tool. It
-/// is added at once through the running Steam, or written directly once Steam
-/// closes. Linux only.
-#[cfg(target_os = "linux")]
-fn add_proton(data: &Data, name: &str, folder: &str, target: &shortcut::Target, icon: Option<&Path>, art: Vec<(String, PathBuf)>) -> Result<String, String> {
-    let launcher = steam::Launcher::write_proton(&data.0, folder, name, target, icon)?;
-    let mut shortcut = steam::Shortcut::new(name, target, icon);
-    shortcut.shortcut_path = launcher.desktop().to_string_lossy().into_owned();
-    shortcut.art = art;
-    // Steam reads the grid folder as it loads, so artwork added now shows after a restart; the shortcut itself is already there.
-    let art_note = if shortcut.art.is_empty() { "" } else { " Artwork will appear after restarting Steam." };
-    if !steam::running() {
-        steam::apply(&shortcut)?;
-        return Ok(format!("{name} is in Steam. It's set to run with Proton. Start Steam to see it."));
-    }
-    // Steam is running: it adds the shortcut itself, at once, and its own write is what lasts.
-    let ids = match steam::existing_id(&launcher) {
-        Some(id) => vec![id],
-        None => match steam::add_now(launcher.desktop()) {
-            Ok(()) => steam_ids(&launcher, name),
-            // Steam wouldn't take it now: a waiting copy adds it once Steam closes.
-            Err(_) => {
-                queue_steam(data, folder, &shortcut)?;
-                return Ok(format!("{name} will be added to Steam when Steam closes. Restart Steam to see it."));
-            }
-        },
-    };
-    if let Ok((user, _)) = steam::account() {
-        for id in ids {
-            let _ = steam::place_art(&user, id, &shortcut.art);
-        }
-    }
-    Ok(format!("{name} is in Steam. It's set to run with Proton.{art_note}"))
 }
 
 /// Adds a native Linux shortcut: a `.desktop` naming the game's own program, so
@@ -1367,14 +1421,22 @@ fn add_native(data: &Data, name: &str, folder: &str, target: &shortcut::Target, 
         return Ok(format!("{name} is in Steam. Start Steam to see it."));
     }
     // Steam is running: it adds the shortcut itself, at once, and its own write is what lasts.
-    let ids = match steam::existing_id(&launcher) {
-        Some(id) => vec![id],
+    let ids = match steam::existing(&launcher) {
+        Some((id, true)) => vec![id],
+        // One added before Quiver's shortcuts started games through it, which Steam's add won't replace: changed, with
+        // its id, once Steam closes (shortcut_upgrade.rs).
+        Some((id, false)) => {
+            let mut shortcut = shortcut;
+            shortcut.appid = Some(id);
+            queue_steam(data, folder, &shortcut)?;
+            return Ok(format!("{name} is in Steam already. It will start through Quiver once Steam closes."));
+        }
         None => match steam::add_now(launcher.desktop()) {
             Ok(()) => steam_ids(&launcher, name),
             // Steam wouldn't take it now: a waiting copy adds it once Steam closes.
             Err(_) => {
                 queue_steam(data, folder, &shortcut)?;
-                return Ok(format!("{name} will be added to Steam when Steam closes. Restart Steam to see it."));
+                return Ok(format!("{name} will be added to Steam when Steam closes. To see it, exit Steam (Steam > Exit), wait a few seconds, then start it again."));
             }
         },
     };
@@ -1404,8 +1466,12 @@ fn steam_ids(launcher: &steam::Launcher, name: &str) -> Vec<u32> {
 
 /// Leaves a shortcut for a separate copy of the launcher to add once Steam closes.
 fn queue_steam(data: &Data, folder: &str, shortcut: &steam::Shortcut) -> Result<(), String> {
-    let queued = data.0.join(format!("steam-{folder}.json"));
-    std::fs::write(&queued, serde_json::to_vec(shortcut).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    queue_steam_file(&data.0.join(format!("steam-{folder}.json")), shortcut)
+}
+
+/// Leaves what's in `queued` (a shortcut, or several) for a separate copy of the launcher to write once Steam closes.
+fn queue_steam_file(queued: &Path, what: &impl Serialize) -> Result<(), String> {
+    std::fs::write(queued, serde_json::to_vec(what).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let args = [OsStr::new("--add-to-steam"), queued.as_os_str()];
     // A Flatpak's copy in a sandbox of its own: this one's ends with the launcher.
     let mut waiting = match sandbox::relaunch(&args) {
@@ -1424,6 +1490,91 @@ fn queue_steam(data: &Data, folder: &str, shortcut: &steam::Shortcut) -> Result<
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// What changing the old shortcuts did (shortcut_upgrade.rs): desktop shortcuts and Steam shortcuts changed, and Steam
+/// shortcuts to change once Steam closes.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ShortcutsUpgraded {
+    desktop: usize,
+    steam: usize,
+    steam_later: usize,
+}
+
+/// Changes the desktop and Steam shortcuts Quiver made before its shortcuts started games through it so they do, as
+/// Quiver starts (shortcut_upgrade.rs). `requests` are the installed apps, each as for a new shortcut. The apps' games
+/// are only looked for when there's a shortcut of Quiver's that might be old.
+#[tauri::command]
+async fn upgrade_shortcuts(app: tauri::AppHandle, requests: Vec<shortcut::ShortcutRequest>) -> Result<ShortcutsUpgraded, String> {
+    let data = app.state::<Data>();
+    let log = |line: String| append_log(&data.0.join("quiver.log"), &format!("shortcuts: {line}"));
+    let mut done = ShortcutsUpgraded::default();
+    let (mut apps, requests): (Vec<shortcut_upgrade::App>, Vec<&shortcut::ShortcutRequest>) = requests
+        .iter()
+        .filter_map(|r| {
+            let folder = install::plain_name(&r.folder).ok()?.to_string();
+            let dir = app_dir(&data, &r.folder, r.dir.clone()).ok();
+            Some((shortcut_upgrade::App { id: r.id.clone(), name: r.name.clone(), folder, dir, game: None }, r))
+        })
+        .unzip();
+    let desktop = shortcut::desktop_dir();
+    let account = steam::account().ok();
+    let list = account.as_ref().and_then(|(user, _)| steam::shortcuts_in(user)).unwrap_or_default();
+    let launchers = data.0.join("steam");
+    let on_desktop = desktop.as_deref().is_some_and(|d| shortcut_upgrade::any_on_desktop(d, &apps));
+    if !on_desktop && !shortcut_upgrade::any_in_steam(&list, &launchers) {
+        return Ok(done);
+    }
+    for (a, r) in apps.iter_mut().zip(&requests) {
+        a.game = target(&data, &r.folder, r.dir.clone(), &r.preferred, r.wine, r.program.clone(), &r.launch).ok();
+    }
+    if let Some(desktop) = desktop.as_deref().filter(|_| on_desktop) {
+        for a in &apps {
+            match shortcut_upgrade::upgrade_desktop(desktop, a) {
+                Ok(true) => {
+                    done.desktop += 1;
+                    log(format!("{}: the desktop shortcut starts it through Quiver now", a.id));
+                }
+                Ok(false) => {}
+                Err(e) => log(format!("{}: the desktop shortcut couldn't be changed: {e}", a.id)),
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    for old in shortcut_upgrade::old_in_steam(&list, &launchers, &apps) {
+        let a = &apps[old.app];
+        match shortcut_upgrade::new_steam(&data.0, &old, a) {
+            Ok(s) => changed.push((a.id.clone(), s)),
+            Err(e) => log(format!("{}: the Steam shortcut couldn't be changed: {e}", a.id)),
+        }
+    }
+    if changed.is_empty() {
+        return Ok(done);
+    }
+    let ids = changed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", ");
+    let shortcuts: Vec<steam::Shortcut> = changed.into_iter().map(|(_, s)| s).collect();
+    if !steam::running() {
+        steam::apply_all(&shortcuts).inspect_err(|e| log(format!("the Steam shortcuts of {ids} couldn't be changed: {e}")))?;
+        log(format!("the Steam shortcuts of {ids} start them through Quiver now"));
+        done.steam = shortcuts.len();
+        return Ok(done);
+    }
+    // A waiting copy Quiver started while Steam runs it would run under Steam: its Stop would end it, and on Linux it keeps
+    // Quiver showing as running (a Steam Deck in Game Mode, where Steam doesn't close anyway). It's done another time.
+    if steam_runs_us() {
+        return Ok(done);
+    }
+    // Steam writes its file as it closes, and its add can't change a shortcut: a waiting copy does it once Steam closes.
+    // One that's waiting already isn't joined by another each start.
+    let queued = data.0.join("steam-upgrade.json");
+    let waiting = std::fs::metadata(&queued).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|e| e < std::time::Duration::from_secs(86_400)));
+    if !waiting {
+        queue_steam_file(&queued, &shortcuts)?;
+        log(format!("the Steam shortcuts of {ids} will start them through Quiver once Steam closes"));
+    }
+    done.steam_later = shortcuts.len();
+    Ok(done)
 }
 
 /// Opens an installed app's folder in the file manager: the folder of an app
@@ -1869,10 +2020,36 @@ async fn pick_copy(app: tauri::AppHandle, window: tauri::WebviewWindow, file: ow
         wanted.extend(["z64", "n64", "v64"]);
         wanted.dedup();
     }
+    // A copy packed in an archive too: Quiver unpacks it (unpack_copy).
+    if !wanted.is_empty() {
+        for archive in ["zip", "7z", "rar"] {
+            if !wanted.contains(&archive) {
+                wanted.push(archive);
+            }
+        }
+    }
     let filter = (!folder && !wanted.is_empty()).then_some(("Your copy", wanted.as_slice()));
     let want = if folder { picker::Want::Folder } else { picker::Want::File };
     let path = picker::choose(&app, &window, want, &title, dir.as_deref().map(Path::new), filter).await?;
     Some(path.to_string_lossy().into())
+}
+
+/// A copy the player picked packed in an archive (a .zip, .7z or .rar the app doesn't read itself), unpacked into the
+/// app's folder: the files in it that could be the copy, for the launcher to check (one) or ask which (several).
+/// Null when `path` isn't packed, and is checked as it is.
+#[tauri::command]
+async fn unpack_copy(app: tauri::AppHandle, folder: String, dir: Option<String>, file: own_copy::SetupFile, path: String) -> Result<Option<Vec<own_copy::Found>>, String> {
+    let app_dir = present_app_dir(&app.state::<Data>(), &folder, dir)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let archive = Path::new(&path);
+        if !own_copy::packed(&file, archive) {
+            return Ok(None);
+        }
+        let into = own_copy::unpacked_dir(&file, &app_dir)?;
+        own_copy::unpack(&file, archive, &into).map(Some)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Whether `path` is a copy the app takes, reading it through once.
@@ -1891,6 +2068,7 @@ async fn check_copy(app: tauri::AppHandle, file: own_copy::SetupFile, path: Stri
 
 /// Puts a checked copy where the app reads it, when the catalog says where: the path it went to, or null when the
 /// app is only told where it is (by flag or environment variable). `wine`: a Windows build run through Wine or Proton.
+/// A copy unpacked from an archive (unpack_copy) is placed where it was unpacked, when it goes nowhere else.
 #[tauri::command]
 async fn place_copy(app: tauri::AppHandle, folder: String, dir: Option<String>, wine: bool, file: own_copy::SetupFile, path: String) -> Result<Option<String>, String> {
     let app_dir = present_app_dir(&app.state::<Data>(), &folder, dir)?;
@@ -1899,16 +2077,154 @@ async fn place_copy(app: tauri::AppHandle, folder: String, dir: Option<String>, 
         let progress = |done, total| {
             let _ = app.emit("copy-progress", CopyProgress { id: id.clone(), step: "place", done, total });
         };
-        own_copy::place(&file, Path::new(&path), &app_dir, wine, &progress).map(|to| to.map(|p| p.to_string_lossy().into_owned()))
+        let copy = Path::new(&path);
+        let placed = own_copy::place(&file, copy, &app_dir, wine, &progress)?;
+        Ok(own_copy::settle(&file, copy, &app_dir, placed).map(|p| p.to_string_lossy().into_owned()))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The port's own setup step, when Play should run it first (port_prepare.rs): what it makes, for the player.
+#[derive(Serialize)]
+struct PrepareAsk {
+    label: Option<String>,
+}
+
+#[tauri::command]
+async fn port_prepare_needed(data: State<'_, Data>, folder: String, dir: Option<String>, launch: launch::LaunchOptions) -> Result<Option<PrepareAsk>, String> {
+    let Ok(app_dir) = present_app_dir(&data, &folder, dir) else { return Ok(None) };
+    let Some(m) = port_setup::read(&app_dir, launch.setup_file.as_deref()) else { return Ok(None) };
+    Ok(port_prepare::needed(&data.0, &m, &app_dir, &launch::port_inputs(&launch.copies)).map(|step| PrepareAsk { label: step.label }))
+}
+
+/// Setup steps running, by app id: set to stop one.
+#[derive(Default)]
+struct Preparing(std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>);
+
+#[derive(Clone, Serialize)]
+struct PrepareProgress {
+    id: String,
+    fraction: Option<f64>,
+    text: String,
+}
+
+/// Runs the port's own setup step, as Play runs the game (the same Wine or Proton on Linux), and tells the page how
+/// far it has got ("port-prepare-progress"). Recorded once it works, so it doesn't run again for this release.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn port_prepare(app: tauri::AppHandle, data: State<'_, Data>, preparing: State<'_, Preparing>, id: String, folder: String, dir: Option<String>, preferred: Vec<String>, wine: bool, launch: launch::LaunchOptions) -> Result<(), port_prepare::Failed> {
+    let problem = |text: String| port_prepare::Failed::problem(text);
+    let app_dir = present_app_dir(&data, &folder, dir.clone()).map_err(problem)?;
+    let m = port_setup::read(&app_dir, launch.setup_file.as_deref()).ok_or_else(|| problem("This app's setup file is gone.".into()))?;
+    let step = port_prepare::step(&m).ok_or_else(|| problem("This app has no setup step.".into()))?;
+    let exe = port_prepare::program(&step, &app_dir, wine).ok_or_else(|| problem("Couldn't find the program for its setup step in the app's folder.".into()))?;
+    if apps_folder::free_space(&app_dir).is_some_and(|free| free < port_prepare::MIN_FREE) {
+        return Err(problem("Its setup step needs at least 1 GB free on the drive the app is on. Free some up, then press Play again.".into()));
+    }
+    // Only the program, run as Play runs the game, without the game's own start words or the player's options.
+    let only = launch::LaunchOptions { executable: Some(exe.to_string_lossy().into_owned()), runner: launch.runner.clone(), windows_runner: launch.windows_runner.clone(), plain: true, ..Default::default() };
+    let target = target(&data, &folder, dir, &preferred, wine, None, &only).map_err(problem)?;
+    let windows = OS == "linux" && (target.program != target.exe || target.steam_proton);
+    let inputs = launch::port_inputs(&launch.copies);
+    let (program, mut args, mut env) = target.command();
+    let (step_args, step_env) = port_prepare::words(&step, &app_dir, &inputs, windows);
+    args.extend(step_args);
+    let ported = app_dir.join(port_setup::DATA);
+    let _ = std::fs::create_dir_all(&ported);
+    let temp = app_dir.join(port_prepare::TEMP);
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).map_err(|e| problem(format!("Couldn't make a temp folder for its setup step: {e}")))?;
+    let temp_text = port_setup::for_game(&temp, windows);
+    env.extend([("TMPDIR", temp_text.clone()), ("TEMP", temp_text.clone()), ("TMP", temp_text)].map(|(k, v)| (k.to_string(), v)));
+    env.extend([("RECOMPLAUNCHER".to_string(), "1".to_string()), ("RECOMPLAUNCHER_DATA".to_string(), port_setup::for_game(&ported, windows))]);
+    env.extend(step_env);
+    sandbox::check(&program).map_err(|e| problem(match e.kind() {
+        std::io::ErrorKind::NotFound if program == Path::new("wine") => "Wine isn't installed. Install it, or choose a Proton under Run with, in Settings or the app's launch options.".to_string(),
+        _ => format!("Couldn't start its setup step: {e}"),
+    }))?;
+    let mut command = host::command(&program);
+    command.args(&args).envs(env).current_dir(&target.dir);
+    let command = sandbox::game(command);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut running = preparing.0.lock().unwrap();
+        if running.contains_key(&id) {
+            return Err(problem("Its setup step is already running.".into()));
+        }
+        running.insert(id.clone(), stop.clone());
+    }
+    let log = game_log::setup_path(&data.0, &id);
+    let data_dir = data.0.clone();
+    let (emit_app, emit_id) = (app.clone(), id.clone());
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let result = port_prepare::run(command, &log, &stop, |p| {
+            let _ = emit_app.emit("port-prepare-progress", PrepareProgress { id: emit_id.clone(), fraction: p.fraction, text: p.text });
+        });
+        let _ = std::fs::remove_dir_all(&temp);
+        if result.is_ok() {
+            port_prepare::record(&data_dir, &m, &app_dir, &inputs);
+        }
+        result
+    })
+    .await
+    .unwrap_or_else(|e| Err(port_prepare::Failed::problem(e.to_string())));
+    preparing.0.lock().unwrap().remove(&id);
+    result
+}
+
+/// Stops the app's setup step, if it's running.
+#[tauri::command]
+fn port_prepare_stop(preparing: State<'_, Preparing>, id: String) {
+    if let Some(stop) = preparing.0.lock().unwrap().get(&id) {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Opens all the app's setup step printed on its last run.
+#[tauri::command]
+fn open_setup_log(data: State<'_, Data>, id: String) -> Result<(), String> {
+    let path = game_log::setup_path(&data.0, &id);
+    if !path.is_file() {
+        return Err("There's no log of its setup step.".into());
+    }
+    open::that_detached(&path).map_err(|e| e.to_string())
+}
+
+/// What the Settings tab shows for a port whose own setup file has settings (port_config.rs): None when it has none
+/// Quiver can show. `setup_file` is the catalog's copy of the file, for an app folder without one.
+#[tauri::command]
+async fn port_settings(data: State<'_, Data>, folder: String, dir: Option<String>, wine: bool, setup_file: Option<String>) -> Result<Option<port_config::View>, String> {
+    let app = app_dir(&data, &folder, dir)?;
+    let Some(m) = port_setup::read(&app, setup_file.as_deref()) else { return Ok(None) };
+    Ok(port_config::view(&m, &app, wine, &port_config::picks(&data.0, &app)))
+}
+
+/// The player changed a setting on the Settings tab: written to the port's settings file, or kept for Play's
+/// command line. What the tab shows after it.
+#[tauri::command]
+async fn set_port_setting(data: State<'_, Data>, folder: String, dir: Option<String>, wine: bool, setup_file: Option<String>, id: String, pick: port_config::Pick) -> Result<Option<port_config::View>, String> {
+    let app = app_dir(&data, &folder, dir)?;
+    let m = port_setup::read(&app, setup_file.as_deref()).ok_or("This app's setup file is gone.")?;
+    let mut picks = port_config::picks(&data.0, &app);
+    port_config::set(&m, &app, wine, &mut picks, &id, pick)?;
+    port_config::save_picks(&data.0, &app, picks.clone())?;
+    Ok(port_config::view(&m, &app, wine, &picks))
 }
 
 /// Whether the player's copy is still where the app reads it.
 #[tauri::command]
 fn copy_present(data: State<'_, Data>, folder: String, dir: Option<String>, wine: bool, file: own_copy::SetupFile, path: String) -> bool {
     present_app_dir(&data, &folder, dir).is_ok_and(|d| own_copy::present(&file, Path::new(&path), &d, wine))
+}
+
+/// What's already where the app reads its copy (`destination`), put there by the player before Quiver knew of it,
+/// if anything: the path, for the launcher to check and keep as the copy. Null when the copy only goes by flag or
+/// environment variable, or nothing's there.
+#[tauri::command]
+fn copy_in_place(data: State<'_, Data>, folder: String, dir: Option<String>, wine: bool, file: own_copy::SetupFile) -> Option<String> {
+    let app_dir = present_app_dir(&data, &folder, dir).ok()?;
+    own_copy::in_place(&file, &app_dir, wine).map(|p| p.to_string_lossy().into_owned())
 }
 
 /// Asks the player for a folder on this computer, opening in `dir` when it's
@@ -2137,6 +2453,12 @@ fn uninstall_mod(data: State<'_, Data>, folder: String, dir: Option<String>, con
     mods::uninstall(&app_dir(&data, &folder, dir)?, &config, &key)
 }
 
+/// Records the release the player says an app's folder holds, nothing downloaded (`install::mark_version`).
+#[tauri::command]
+fn mark_version(data: State<'_, Data>, folder: String, dir: Option<String>, version: String) -> Result<(), String> {
+    install::mark_version(&present_app_dir(&data, &folder, dir)?, &version)
+}
+
 /// Removes an installed app; fails with "cancelled" when the player says no to Windows uninstalling it.
 #[tauri::command]
 async fn uninstall(app: tauri::AppHandle, folder: String, dir: Option<String>) -> Result<(), String> {
@@ -2217,7 +2539,7 @@ async fn gitlab_limit(url: String, token: Option<String>) -> Result<GitlabLimit,
     let client = match CLIENT.get() {
         Some(client) => client,
         None => {
-            let client = reqwest::Client::builder().user_agent("QuiverLauncher/4").build().map_err(|e| e.to_string())?;
+            let client = crate::net::client_builder().user_agent("QuiverLauncher/4").build().map_err(|e| e.to_string())?;
             CLIENT.get_or_init(|| client)
         }
     };
@@ -2279,7 +2601,8 @@ fn append_log(path: &Path, line: &str) {
     use std::io::Write;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{stamp} {line}");
+        // In one write, so lines from Quiver and a shortcut's helper at once don't run into each other.
+        let _ = file.write_all(format!("{stamp} {line}\n").as_bytes());
     }
 }
 
@@ -2541,7 +2864,28 @@ pub fn run() {
             return steam::wait_and_apply(Path::new(file));
         }
     }
-    let builder = tauri::Builder::default();
+    // A data folder a shortcut was given, for the Quiver it was made by (shortcut_play.rs): as QUIVER_DATA, which the
+    // Quivers it starts get too.
+    if let Some(data) = shortcut_play::data_arg(&args) {
+        std::env::set_var("QUIVER_DATA", data);
+    }
+    // The middleman a shortcut starts its Quiver through on Windows (shortcut_play.rs).
+    #[cfg(desktop)]
+    if args.iter().any(|a| a == shortcut_play::HOP) {
+        std::process::exit(shortcut_play::hop());
+    }
+    // A shortcut starting a game through Quiver: no window, and none of the launcher (shortcut_play.rs).
+    #[cfg(desktop)]
+    if args.iter().any(|a| a == shortcut_play::LAUNCH) {
+        std::process::exit(shortcut_play::helper(&args));
+    }
+    // Started by a link to one of its pages (links.rs): the Quiver that's open takes it, if one is.
+    let link = links::from_args(&args);
+    #[cfg(desktop)]
+    if link.as_deref().is_some_and(links::forward) {
+        return;
+    }
+    let builder = tauri::Builder::default().manage(links::Links::new(link.as_deref().and_then(links::parse)));
     // Chromium without its sandbox, as WebKitGTK ran here: with it, CEF aborts at start where unprivileged user
     // namespaces are restricted (Ubuntu 24.04 on) unless a setuid chrome-sandbox is installed, which only a deb
     // can do. QUIVER_CDP_PORT opens the DevTools protocol on 127.0.0.1, for tests and debugging.
@@ -2566,7 +2910,13 @@ pub fn run() {
     #[cfg(windows)]
     let builder = if std::env::var_os("QUIVER_DATA").is_none() && portable_data().is_none() {
         builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
-            if !args.iter().any(|a| a == tray::ARG) {
+            // A link that started a Quiver as this one was starting, before it listened (links.rs).
+            if let Some(target) = links::from_args(&args).as_deref().and_then(links::parse) {
+                return links::arrived(app, target);
+            }
+            // One a shortcut started with no window finds this one answering already.
+            let unseen = [tray::ARG, shortcut_play::HOST, shortcut_play::UPLOAD];
+            if !args.iter().any(|a| unseen.contains(&a.as_str())) {
                 tray::open_window(app);
             }
         }))
@@ -2620,9 +2970,11 @@ pub fn run() {
             let unseen = std::env::args().any(|a| a == tray::ARG);
             #[cfg(not(windows))]
             let unseen = false;
+            // Started by a shortcut: no window, unless there's a question to ask (shortcut_play.rs).
+            let for_shortcut = shortcut_play::started(&std::env::args().collect::<Vec<_>>()).host;
             #[cfg(windows)]
             app.manage(tray::Tray::new(settings["closeToTray"] == true, unseen));
-            let maximize = main_window(app, &dir, theme_of(settings["theme"].as_str()), title_bar, !unseen)?;
+            let maximize = main_window(app, &dir, theme_of(settings["theme"].as_str()), title_bar, !unseen && !for_shortcut)?;
             #[cfg(not(windows))]
             let _ = maximize;
             // Paint behind the page in the theme it will draw in.
@@ -2639,7 +2991,7 @@ pub fn run() {
             if let Err(e) = tray::refresh(app.handle()) {
                 append_log(&dir.join("quiver.log"), &format!("Couldn't show the tray icon: {e}"));
             }
-            if full && !unseen {
+            if full && !unseen && !for_shortcut {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = fullscreen(&window, true, title_bar);
                 }
@@ -2656,18 +3008,31 @@ pub fn run() {
                 append_log(&dir.join("quiver.log"), &line);
             }
             delete_moved(None, &dir, old);
+            app.manage(shortcut_play::Host::default());
+            #[cfg(desktop)]
+            shortcut_play::listen(app.handle(), &dir, for_shortcut);
+            // The games' own logs, kept from growing without end (game_log.rs).
+            #[cfg(desktop)]
+            game_log::keep_small(&dir);
             app.manage(Data(dir, std::sync::Mutex::new(apps)));
             app.manage(Snapshotted(Default::default()));
             app.manage(gamepad::Pads::default());
             app.manage(Installing::default());
             app.manage(CacheFetching::default());
             app.manage(Running::default());
+            app.manage(Preparing::default());
             app.manage(Watching::default());
             app.manage(discord::Presence::new());
             #[cfg(target_os = "android")]
             app.manage(Playing::default());
             app.manage(picker::Picks::default());
             gamepad::start(app.handle().clone());
+            // A portable copy or an AppImage opens Quiver's links, when no installed copy does. Never a debug build (a dev
+            // build or the tests'): it would keep the links from then on, and a dev build's page needs its dev server.
+            #[cfg(any(windows, target_os = "linux"))]
+            if !cfg!(debug_assertions) {
+                std::thread::spawn(links::register);
+            }
             #[cfg(all(feature = "cef", target_os = "linux"))]
             x11_wheel::start(app.handle().clone());
             #[cfg(target_os = "linux")]
@@ -2679,6 +3044,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             session::close_combo,
+            game_log::game_log,
             config,
             pc_specs,
             cancel_install,
@@ -2733,6 +3099,13 @@ pub fn run() {
             set_window_position,
             create_shortcut,
             add_to_steam,
+            add_quiver_to_steam,
+            upgrade_shortcuts,
+            shortcut_play::shortcut_requests,
+            shortcut_play::shortcut_start,
+            shortcut_play::shortcut_refuse,
+            shortcut_play::shortcut_done,
+            shortcut_play::shortcut_window,
             open_url,
             to_background,
             set_tray,
@@ -2785,15 +3158,24 @@ pub fn run() {
             installed_mods,
             install_mod,
             uninstall_mod,
+            mark_version,
             steam_keyboard,
             pick_executable,
             list_programs,
             found_program,
             find_copies,
+            port_prepare_needed,
+            port_prepare,
+            port_prepare_stop,
+            open_setup_log,
             pick_copy,
+            unpack_copy,
             check_copy,
             place_copy,
             copy_present,
+            port_settings,
+            set_port_setting,
+            copy_in_place,
             android_app_gone,
             file_kinds,
             missed_programs,
@@ -2802,7 +3184,8 @@ pub fn run() {
             pick_proton,
             gamepad::controllers,
             gamepad::page_focus,
-            gamepad::controller_labels
+            gamepad::controller_labels,
+            links::take_links
         ])
         .build(tauri::generate_context!())
         .expect("error while running Quiver Launcher")
@@ -2810,6 +3193,16 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             if let tauri::RunEvent::Exit = _event {
                 keyboard::kwin::unload_now();
+            }
+            if let tauri::RunEvent::Exit = _event {
+                shortcut_play::stop_listening(_app);
+            }
+            // macOS hands a link to the Quiver that's open, or to the one it starts for it (links.rs).
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = &_event {
+                for target in urls.iter().filter_map(|url| links::parse(url.as_str())) {
+                    links::arrived(_app, target);
+                }
             }
             // Back from an app started from Quiver: that's its play time.
             #[cfg(target_os = "android")]

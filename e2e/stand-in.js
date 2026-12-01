@@ -106,6 +106,9 @@ export function standInForRust({ api, state = {}, config: more = {}, maximized =
     },
     // An app's saves (saves-tab.tsx): none known and no backups; making and restoring them is the real app's to show.
     saves_info: () => ({ places: [], from: "none", backups: [] }),
+    shortcut_requests: () => [],
+    // quiverlauncher:// links a test hands the page (window.__links), with the open-links event it emits itself.
+    take_links: () => (window.__links ?? []).splice(0),
     saves_choose: () => ({ places: [], from: "none", backups: [] }),
     saves_to_report: () => ({ os: "linux", places: [] }),
     saves_restore_plan: () => [],
@@ -138,6 +141,7 @@ export function standInForRust({ api, state = {}, config: more = {}, maximized =
     // The player's own copy of a game (own-copy-setup.tsx): none found, and one set up stays where it was put.
     find_copies: () => files.foundCopies ?? [],
     copy_present: () => true,
+    copy_in_place: () => files.copyInPlace ?? null,
     "plugin:event|listen": ({ event, handler }) => {
       const id = ++next;
       if (!listeners.has(event)) listeners.set(event, new Map());
